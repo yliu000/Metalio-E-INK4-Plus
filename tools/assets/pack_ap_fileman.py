@@ -18,7 +18,8 @@ def pack(source: Path, output: Path, translations: Path | None = None) -> None:
         if re.search(r"[\u3400-\u9fff]", visible_source):
             raise ValueError("Untranslated Chinese text in English file manager page")
     page = page.replace('src="cloudzao-logo.png"', 'src="/cloudzao-logo.png"', 1)
-    packed = zlib.compress(page.encode("utf-8"), 9, wbits=31)
+    compressor = zlib.compressobj(level=9, wbits=31)
+    packed = compressor.compress(page.encode("utf-8")) + compressor.flush()
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(packed)
 

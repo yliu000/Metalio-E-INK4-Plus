@@ -185,7 +185,14 @@ esp_err_t UartUhci::InitGdma(const Config& config) {
     ESP_RETURN_ON_ERROR(gdma_config_transfer(rx_dma_chan_, &transfer_cfg), kTag, "RX DMA config failed");
 
     // Get RX alignment constraints
-    gdma_get_alignment_constraints(rx_dma_chan_, &rx_int_mem_align_, &rx_ext_mem_align_);
+    gdma_channel_alignment_info_t alignment_info = {};
+    ESP_RETURN_ON_ERROR(
+        gdma_get_channel_alignment_constraints(rx_dma_chan_, &alignment_info),
+        kTag, "get RX alignment constraints failed");
+    rx_int_mem_align_ = alignment_info.int_mem_alignment;
+    rx_ext_mem_align_ = MAX_OF(
+        alignment_info.ext_enc_mem_alignment,
+        alignment_info.ext_no_enc_mem_alignment);
 
     // Create RX DMA link list with buffer pool size and owner checking enabled
     // Each buffer gets one DMA node, owner mechanism manages buffer availability
