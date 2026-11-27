@@ -71,6 +71,43 @@ bool SafeBookId(const std::string& value) {
     });
 }
 
+/** Replace a file on FATFS, where rename(source, existing_destination) returns EEXIST. */
+bool ReplaceTempFile(const std::string& temporary, const std::string& destination) {
+    const std::string backup = destination + ".bak";
+    struct stat destination_stat{};
+    bool destination_exists = stat(destination.c_str(), &destination_stat) == 0;
+    if (!destination_exists && errno != ENOENT) return false;
+
+    struct stat backup_stat{};
+    const bool backup_exists = stat(backup.c_str(), &backup_stat) == 0;
+    if (!backup_exists && errno != ENOENT) return false;
+    if (backup_exists) {
+        if (destination_exists) {
+            if (unlink(backup.c_str()) != 0) return false;
+        } else {
+            // Recover an interrupted replace that moved the old file to backup.
+            if (rename(backup.c_str(), destination.c_str()) != 0) return false;
+            destination_exists = true;
+        }
+    }
+
+    if (!destination_exists) return rename(temporary.c_str(), destination.c_str()) == 0;
+    if (rename(destination.c_str(), backup.c_str()) != 0) return false;
+    if (rename(temporary.c_str(), destination.c_str()) != 0) {
+        const int publish_error = errno;
+        if (rename(backup.c_str(), destination.c_str()) != 0) {
+            ESP_LOGW(TAG, "atomic replace failed; previous file remains in backup restore_error=%d",
+                     errno);
+        }
+        errno = publish_error;
+        return false;
+    }
+    if (unlink(backup.c_str()) != 0) {
+        ESP_LOGW(TAG, "atomic replace succeeded but backup cleanup failed error=%d", errno);
+    }
+    return true;
+}
+
 bool WriteAtomically(const std::string& path, const void* data, size_t size) {
     const std::string tmp = path + ".tmp";
     FILE* fp = std::fopen(tmp.c_str(), "wb");
@@ -82,7 +119,7 @@ bool WriteAtomically(const std::string& path, const void* data, size_t size) {
         unlink(tmp.c_str());
         return false;
     }
-    if (rename(tmp.c_str(), path.c_str()) != 0) {
+    if (!ReplaceTempFile(tmp, path)) {
         unlink(tmp.c_str());
         return false;
     }
@@ -279,7 +316,7 @@ bool WeReadStore::SaveShelf(const std::vector<RemoteBook>& shelf) const {
               (records.empty() || std::fwrite(records.data(), sizeof(ShelfDiskRecord), records.size(), fp) == records.size()) &&
               std::fflush(fp) == 0 && fsync(fileno(fp)) == 0;
     if (std::fclose(fp) != 0) ok = false;
-    if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
+    if (!ok || !ReplaceTempFile(tmp, path)) {
         unlink(tmp.c_str());
         ESP_LOGW(TAG, "SaveShelf failed: write or atomic rename error=%d", errno);
         return false;
