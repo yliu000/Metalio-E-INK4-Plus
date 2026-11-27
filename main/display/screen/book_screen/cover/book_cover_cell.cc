@@ -1,13 +1,9 @@
+#include "book_screen/cover/book_cover_geometry.h"
 #include "epd_content_policy.h"
 #include "book_screen/cover/book_cover_cell.h"
-#include "book_screen/book_screen_priv.h"
-#include "book_screen/shelf/book_bookshelf.h"
 #include "book_screen/cover/book_cover_style.h"
-#include "book_screen/cover/book_cover_workers.h"
 #include "book_screen/book_font_runtime.h"
-#include "book_screen/shelf/book_shelf_ops.h"
 #include "book_screen/book_text_util.h"
-#include "book_screen/reader/book_reader_prefs.h"
 
 #include <lvgl.h>
 #include <algorithm>
@@ -72,24 +68,28 @@ lv_obj_t* CreateCoverSlot(lv_obj_t* parent, const reader::BookInfo& info, lv_coo
 lv_obj_t* CreateBookCoverCell(lv_obj_t* parent, const reader::BookInfo& info, int index,
                               lv_coord_t cell_w, lv_coord_t cover_h,
                               std::vector<std::unique_ptr<reader::RasterImage>>& cover_store,
-                              bool long_press_delete, lv_coord_t title_gap, bool show_title, bool directory) {
-    auto& st = Book_State();
+                              const BookCoverCellOptions& options) {
+    const bool directory = options.directory;
     lv_obj_t* cell = lv_obj_create(parent);
     lv_obj_remove_style_all(cell);
     lv_obj_set_width(cell, cell_w);
     lv_obj_set_height(cell, LV_SIZE_CONTENT);
     lv_obj_set_flex_flow(cell, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(cell, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_row(cell, show_title ? title_gap : 0, 0);
+    lv_obj_set_style_pad_row(cell, options.show_title ? options.title_gap : 0, 0);
     lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
     Book_DisableScroll(cell);
     lv_obj_set_user_data(cell, reinterpret_cast<void*>(static_cast<intptr_t>(index)));
     HapticAttachClick(cell);
-    lv_obj_add_event_cb(cell, directory ? OnShelfFolderClicked : OnBookRowClicked, LV_EVENT_CLICKED,
-                        reinterpret_cast<void*>(static_cast<intptr_t>(index)));
-    if (long_press_delete) {
-        lv_obj_add_event_cb(cell, OnBookRowLongPressed, LV_EVENT_LONG_PRESSED,
-                            reinterpret_cast<void*>(static_cast<intptr_t>(index)));
+    if (options.click_handler != nullptr) {
+        lv_obj_add_event_cb(cell, options.click_handler, LV_EVENT_CLICKED,
+                            options.event_user_data ? options.event_user_data
+                                                    : reinterpret_cast<void*>(static_cast<intptr_t>(index)));
+    }
+    if (options.long_press_delete && options.long_press_handler != nullptr) {
+        lv_obj_add_event_cb(cell, options.long_press_handler, LV_EVENT_LONG_PRESSED,
+                            options.event_user_data ? options.event_user_data
+                                                    : reinterpret_cast<void*>(static_cast<intptr_t>(index)));
     }
 
     auto cover = std::make_unique<reader::RasterImage>();
@@ -97,15 +97,15 @@ lv_obj_t* CreateBookCoverCell(lv_obj_t* parent, const reader::BookInfo& info, in
     lv_obj_t* host =
         CreateCoverSlot(cell, info, cell_w, cover_h, cover.get(), &need_embed_fill, directory);
     cover_store.push_back(std::move(cover));
-    if (!directory && (need_embed_fill || st.shelf.back_root == BookUiState::NavRoot::kShelf)) {
-        EnqueueListCoverFill(info, CoverFrameInner(cell_w), CoverFrameInner(cover_h), host,
-                             cover_store.back().get());
+    if (!directory && options.book_model && options.request_model_cover) {
+        options.request_model_cover(options.book_model, CoverFrameInner(cell_w), CoverFrameInner(cover_h),
+                                    host, cover_store.back().get(), options.request_user_data);
+    } else if (!directory && (need_embed_fill || options.request_even_if_cached) && options.request_cover) {
+        options.request_cover(info, CoverFrameInner(cell_w), CoverFrameInner(cover_h), host,
+                              cover_store.back().get(), options.request_user_data);
     }
 
-    const int pct_x10 = !directory && st.shelf.back_root != BookUiState::NavRoot::kShelf &&
-                            BookReaderPrefsShowShelfProgress() != 0
-                            ? Book_CachedProgressX10OrZero(info.path.c_str())
-                            : -1;
+    const int pct_x10 = !directory && options.show_progress ? options.progress_x10 : -1;
     if (pct_x10 >= 0) {
         lv_obj_t* badge = Book_CreateProgressPctBadge(host, pct_x10);
         if (badge != nullptr) {
@@ -117,7 +117,7 @@ lv_obj_t* CreateBookCoverCell(lv_obj_t* parent, const reader::BookInfo& info, in
     }
 
 
-    if (show_title) {
+    if (options.show_title) {
         const lv_font_t* item_font = Book_ItemFont();
         lv_obj_t* title = lv_label_create(cell);
         lv_obj_set_width(title, cell_w);
@@ -129,7 +129,7 @@ lv_obj_t* CreateBookCoverCell(lv_obj_t* parent, const reader::BookInfo& info, in
         lv_label_set_text(title, clipped.c_str());
         lv_obj_clear_flag(title, LV_OBJ_FLAG_CLICKABLE);
     }
-    if (long_press_delete && st.shelf.shelf_multi) {
+    if (options.long_press_delete && options.show_selection) {
         lv_obj_t* check = lv_obj_create(cell);
         lv_obj_remove_style_all(check);
         lv_obj_set_size(check, kShelfCoverCheckSize, kShelfCoverCheckSize);
@@ -144,7 +144,7 @@ lv_obj_t* CreateBookCoverCell(lv_obj_t* parent, const reader::BookInfo& info, in
         lv_obj_set_pos(check,cell_w-kShelfCoverCheckSize/2,0);
         Book_DisableScroll(check);
 
-        if (ShelfItemSelected(index)) {
+        if (options.selected) {
             lv_obj_t* mark = lv_label_create(check);
             lv_label_set_text(mark, "√");
             lv_obj_set_style_text_font(mark, Book_ItemFont(), 0);
@@ -155,5 +155,21 @@ lv_obj_t* CreateBookCoverCell(lv_obj_t* parent, const reader::BookInfo& info, in
     }
 
     return cell;
+}
+
+lv_obj_t* CreateBookCoverCell(lv_obj_t* parent,
+                              std::shared_ptr<reader::book_screen::IBookModel> model, int index,
+                              lv_coord_t cell_w, lv_coord_t cover_h,
+                              std::vector<std::unique_ptr<reader::RasterImage>>& cover_store,
+                              BookCoverCellOptions options) {
+    if (!model) return nullptr;
+    const auto& metadata = model->Metadata();
+    reader::BookInfo info;
+    info.path = metadata.local_path;
+    info.title = metadata.title;
+    info.author = metadata.author;
+    info.format = metadata.format;
+    options.book_model = std::move(model);
+    return CreateBookCoverCell(parent, info, index, cell_w, cover_h, cover_store, options);
 }
 

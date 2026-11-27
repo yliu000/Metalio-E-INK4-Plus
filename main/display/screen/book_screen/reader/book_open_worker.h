@@ -7,7 +7,8 @@
 /** @brief 先展示加载页，再后台解析；避免点「开始阅读」后长时间无响应 */
 void ShowOpenProgress(int percent);
 /** @brief 启动打开书籍 worker */
-void StartOpenWorker(int book_index);
+namespace reader { struct BookInfo; }
+void StartOpenWorker(const reader::BookInfo& info);
 /** @brief 异步进入正文（LVGL 任务入口） */
 void StartReadAsync(void* user_data);
 /** @brief 执行触摸分区动作 */

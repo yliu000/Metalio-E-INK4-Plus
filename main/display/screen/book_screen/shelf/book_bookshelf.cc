@@ -2,6 +2,7 @@
 #include "epd_content_policy.h"
 #include "epd_refresh.h"
 #include "book_screen/shelf/book_bookshelf.h"
+#include "book_screen/shelf/paged_shelf_model.h"
 #include "book_screen/book_screen_priv.h"
 #include "book_screen/cover/book_cover_cell.h"
 #include "book_screen/cover/book_cover_geometry.h"
@@ -79,46 +80,53 @@ lv_coord_t ShelfBookWidth() {
     return (Book_ContentWidth()-2*ShelfSideInset()-ShelfColumnGap()*(kShelfCols-1))/kShelfCols;
 }
 
-void RenderBookshelfPage() {
-    auto& st = Book_State();
-    if (st.shelf.list_body == nullptr) {
+void RenderBookshelfPage(ShelfUiState& shelf) {
+    if (shelf.list_body == nullptr) {
         return;
     }
     CancelListCoverFill();
 
-    if (!EnsureShelfDirectoryPage() || st.shelf.directory_failed) {
-        if (st.shelf.directory_loading && !st.shelf.shelf_entries.empty() &&
-            esp_timer_get_time() - st.shelf.directory_requested_us < 180000) return;
-        lv_obj_clean(st.shelf.list_body);
-        st.shelf.shelf_covers.clear();
-        Book_ShowMessage(st.shelf.list_body, st.shelf.directory_failed ? Lang::Strings::DIRECTORY_READ_FAILED : Lang::Strings::BOOK_LOADING, Book_ListFont());
+    if (!EnsureShelfDirectoryPage() || shelf.directory_failed) {
+        if (shelf.directory_loading && !Book_Models().shelf.entries.empty() &&
+            esp_timer_get_time() - shelf.directory_requested_us < 180000) return;
+        lv_obj_clean(shelf.list_body);
+        shelf.shelf_covers.clear();
+        const char* message = shelf.directory_failed
+                                  ? (shelf.directory_error.empty() ? Lang::Strings::DIRECTORY_READ_FAILED
+                                                                   : shelf.directory_error.c_str())
+                                  : Lang::Strings::BOOK_LOADING;
+        Book_ShowMessage(shelf.list_body, message, Book_ListFont());
         return;
     }
-    if (st.shelf.shelf_view == kBookReaderShelfViewList) {
+    if (shelf.shelf_view == kBookReaderShelfViewList) {
         RenderBookshelfListPage();
         return;
     }
 
-    lv_obj_set_style_layout(st.shelf.list_body, LV_LAYOUT_FLEX, 0);
-    lv_obj_set_flex_flow(st.shelf.list_body, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(st.shelf.list_body, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START,
+    lv_obj_set_style_layout(shelf.list_body, LV_LAYOUT_FLEX, 0);
+    lv_obj_set_flex_flow(shelf.list_body, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(shelf.list_body, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START,
                           LV_FLEX_ALIGN_START);
-    lv_obj_set_style_pad_row(st.shelf.list_body, kShelfRowGap, 0);
-    lv_obj_set_style_pad_column(st.shelf.list_body, kShelfColGap, 0);
+    lv_obj_set_style_pad_row(shelf.list_body, kShelfRowGap, 0);
+    lv_obj_set_style_pad_column(shelf.list_body, kShelfColGap, 0);
 
     Book_ClampListPage();
-    lv_obj_clean(st.shelf.list_body);
-    st.shelf.shelf_covers.clear();
-    Book_DisableScroll(st.shelf.list_body);
+    lv_obj_clean(shelf.list_body);
+    shelf.shelf_covers.clear();
+    Book_DisableScroll(shelf.list_body);
 
-    if (st.shelf.books.empty()) {
-        lv_obj_set_flex_flow(st.shelf.list_body, LV_FLEX_FLOW_COLUMN);
-        char tip[160];
-        std::snprintf(tip, sizeof(tip), Lang::Strings::BOOK_EMPTY_SHELF_FMT,
-                      SdUserPath(reader::kDefaultBooksDir));
-        Book_ShowMessage(st.shelf.list_body, tip, Book_ListFont());
-        if (st.shelf.list_footer != nullptr) {
-            lv_label_set_text(st.shelf.list_footer, "1/1");
+    if (Book_Models().shelf.entries.empty()) {
+        lv_obj_set_flex_flow(shelf.list_body, LV_FLEX_FLOW_COLUMN);
+        if (Book_Models().shelf.model && Book_Models().shelf.model->Capabilities().requires_sd) {
+            char tip[160];
+            std::snprintf(tip, sizeof(tip), Lang::Strings::BOOK_EMPTY_SHELF_FMT,
+                          SdUserPath(reader::kDefaultBooksDir));
+            Book_ShowMessage(shelf.list_body, tip, Book_ListFont());
+        } else {
+            Book_ShowMessage(shelf.list_body, Lang::Strings::COMMON_EMPTY, Book_ListFont());
+        }
+        if (shelf.list_footer != nullptr) {
+            lv_label_set_text(shelf.list_footer, "1/1");
         }
         RefreshShelfFooterMode();
         return;
@@ -127,22 +135,65 @@ void RenderBookshelfPage() {
     const lv_coord_t content_w = Book_ContentWidth();
     const lv_coord_t cell_w = ShelfBookWidth();
     const lv_coord_t cover_h =
-        st.shelf.shelf_cover_h > 0 ? st.shelf.shelf_cover_h : (cell_w * 4 / 3);
+        shelf.shelf_cover_h > 0 ? shelf.shelf_cover_h : (cell_w * 4 / 3);
 
     const int start = 0;
-    const int end = std::min(start + st.shelf.list_page_size, static_cast<int>(st.shelf.books.size()));
+    const int end = std::min(start + shelf.list_page_size, static_cast<int>(Book_Models().shelf.entries.size()));
     const lv_coord_t front_h=ShelfBaseFrontHeight();
     PrepareShelfBase(content_w);
     for(int row_start=start;row_start<end;row_start+=kShelfCols) {
-        auto* row=lv_obj_create(st.shelf.list_body);lv_obj_remove_style_all(row);
+        auto* row=lv_obj_create(shelf.list_body);lv_obj_remove_style_all(row);
         lv_obj_set_size(row,content_w,cover_h+front_h+UiSy(6)+kShelfCoverCheckSize/2);
         Book_DisableScroll(row);lv_obj_clear_flag(row,LV_OBJ_FLAG_CLICKABLE);
         CreateShelfBase(row,cover_h+kShelfCoverCheckSize/2);
         for(int col=0;col<kShelfCols && row_start+col<end;++col) {
             const int i=row_start+col;
-            auto* cell=CreateBookCoverCell(row,st.shelf.books[static_cast<size_t>(i)],i,cell_w,cover_h,
-                                          st.shelf.shelf_covers,true,0,true,
-                                          st.shelf.shelf_entries[i].kind == reader::BookDirEntry::Kind::kFolder);
+            const auto& entry = Book_Models().shelf.entries[static_cast<size_t>(i)];
+            const bool directory = entry.kind == reader::book_screen::ShelfEntry::Kind::kFolder;
+            BookCoverCellOptions cover_options;
+            cover_options.directory = directory;
+            const auto capabilities = Book_Models().shelf.model
+                                          ? Book_Models().shelf.model->Capabilities()
+                                          : reader::book_screen::ShelfCapabilities{};
+            cover_options.long_press_delete = capabilities.multi_select;
+            cover_options.show_title = true;
+            cover_options.show_selection = shelf.shelf_multi;
+            cover_options.selected = ShelfItemSelected(i);
+            cover_options.click_handler = directory ? OnShelfFolderClicked : OnBookRowClicked;
+            cover_options.long_press_handler = OnBookRowLongPressed;
+            cover_options.request_model_cover = [](std::shared_ptr<reader::book_screen::IBookModel> book,
+                                                   int max_w, int max_h, lv_obj_t* host,
+                                                   reader::RasterImage* slot, void*) {
+                // A remote model may expose its future cache path before it has
+                // downloaded the book. Prefer its cover loader when it has a URL;
+                // only local books should extract covers from the EPUB on disk.
+                if (book && book->Metadata().cover_url.empty() &&
+                    !book->Metadata().local_path.empty()) {
+                    const auto& metadata = book->Metadata();
+                    reader::BookInfo info;
+                    info.path = metadata.local_path;
+                    info.title = metadata.title;
+                    info.author = metadata.author;
+                    info.format = metadata.format;
+                    info.file_size = metadata.file_size;
+                    info.mtime = metadata.modified_at;
+                    EnqueueListCoverFill(info, max_w, max_h, host, slot);
+                    return;
+                }
+                EnqueueModelCoverFill(std::move(book), max_w, max_h, host, slot);
+            };
+            lv_obj_t* cell = nullptr;
+            if (directory || !entry.book) {
+                reader::BookInfo info;
+                info.path = entry.id;
+                info.title = entry.title;
+                cover_options.request_model_cover = nullptr;
+                cell = CreateBookCoverCell(row, info, i, cell_w, cover_h,
+                                           shelf.shelf_covers, cover_options);
+            } else {
+                cell = CreateBookCoverCell(row, entry.book, i, cell_w, cover_h,
+                                           shelf.shelf_covers, cover_options);
+            }
             lv_obj_set_style_layout(cell,LV_LAYOUT_NONE,0);
             // The whole circle must lie inside the cell's native clip/hit bounds.
             const lv_coord_t circle_inset=kShelfCoverCheckSize/2;
@@ -155,28 +206,29 @@ void RenderBookshelfPage() {
         }
     }
 
-    if (st.shelf.list_footer != nullptr) {
+    if (shelf.list_footer != nullptr) {
         char foot[48];
-        std::snprintf(foot, sizeof(foot), "%d/%d", st.shelf.list_page + 1, Book_ListPageCount());
-        lv_label_set_text(st.shelf.list_footer, foot);
+        std::snprintf(foot, sizeof(foot), "%d/%d", shelf.list_page + 1, Book_ListPageCount());
+        lv_label_set_text(shelf.list_footer, foot);
     }
     RefreshShelfFooterMode();
     EpdAfterNextSubmit(ScheduleListCoverFill);
 }
 
-lv_obj_t* CreateBookshelfScreen() {
-    auto& st = Book_State();
+lv_obj_t* CreateBookshelfScreen(ShelfUiState& shelf,
+                                std::shared_ptr<reader::book_screen::IShelfModel> model,
+                                const char* title, lv_obj_t* (*create_login_screen)()) {
     CancelShelfDirectory();
-    ReleaseReaderSessionForLeave();
-    st.shelf.shelf_multi = false;
-    st.shelf.shelf_selected.clear();
-    st.shelf.shelf_suppress_click_until_us = 0;
-    st.shelf.shelf_suppress_click_idx = -1;
-    st.shelf.multi_bar = nullptr;
-    st.shelf.back_root = BookUiState::NavRoot::kShelf;
+    Book_Models().shelf.model = std::move(model);
+    shelf.shelf_multi = false;
+    shelf.shelf_selected.clear();
+    shelf.shelf_suppress_click_until_us = 0;
+    shelf.shelf_suppress_click_idx = -1;
+    shelf.multi_bar = nullptr;
+    shelf.back_root = BookUiState::NavRoot::kShelf;
     CancelListCoverFill();
-    st.shelf.recent_covers.clear();
-    st.shelf.shelf_covers.clear();
+    shelf.recent_covers.clear();
+    shelf.shelf_covers.clear();
     ScreenPaintCoalesceReset(&s_shelf_check_paint);
 
     ScreenSetIsHome(false);
@@ -186,34 +238,35 @@ lv_obj_t* CreateBookshelfScreen() {
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_set_style_text_font(scr, Book_ListFont(), 0);
     lv_obj_set_style_text_color(scr, lv_color_black(), 0);
-    st.shelf.list_scr = scr;
+    shelf.list_scr = scr;
     lv_obj_add_event_cb(
         scr,
         [](lv_event_t* e) {
-            auto& s = Book_State();
+            auto& shelf_state = *static_cast<ShelfUiState*>(lv_event_get_user_data(e));
             const auto* tgt = static_cast<lv_obj_t*>(lv_event_get_target(e));
-            if (s.shelf.list_scr == tgt) {
+            if (shelf_state.list_scr == tgt) {
                 CancelShelfDirectory();
+                Book_Models().shelf.model = nullptr;
                 CancelListCoverFill();
-                s.shelf.list_scr = nullptr;
-                s.shelf.list_body = nullptr;
-                s.shelf.list_footer = nullptr;
-                s.shelf.multi_bar = nullptr;
-                s.shelf.shelf_title_lbl = nullptr;
-                s.shelf.shelf_view_cover_btn = nullptr;
-                s.shelf.shelf_view_list_btn = nullptr;
-                s.shelf.shelf_multi = false;
-                s.shelf.shelf_selected.clear();
+                shelf_state.create_login_screen = nullptr;
+                shelf_state.list_scr = nullptr;
+                shelf_state.list_body = nullptr;
+                shelf_state.list_footer = nullptr;
+                shelf_state.multi_bar = nullptr;
+                shelf_state.shelf_title_lbl = nullptr;
+                shelf_state.shelf_view_cover_btn = nullptr;
+                shelf_state.shelf_view_list_btn = nullptr;
+                shelf_state.shelf_multi = false;
+                shelf_state.shelf_selected.clear();
                 ScreenPaintCoalesceReset(&s_shelf_check_paint);
-                s.shelf.recent_covers.clear();
-                s.shelf.shelf_covers.clear();
-                s.shelf.shelf_entries.clear();
+                shelf_state.recent_covers.clear();
+                shelf_state.shelf_covers.clear();
+                Book_Models().shelf.entries.clear();
             }
         },
-        LV_EVENT_DELETE, nullptr);
+        LV_EVENT_DELETE, &shelf);
 
     EpdStatusBar status = ScreenCreateStatusBar(scr);
-    st.reader.status_label = status.status_label;
     if (status.status_label) {
         // 标题改在内容区「我的书架」行；状态栏留给多选计数
         lv_label_set_text(status.status_label, "");
@@ -223,18 +276,24 @@ lv_obj_t* CreateBookshelfScreen() {
     }
 
     BookReaderPrefsEnsureLoaded();
-    st.shelf.shelf_view = BookReaderPrefsShelfView();
-    if (st.shelf.shelf_dir.empty() || st.shelf.shelf_dir.rfind(reader::kDefaultBooksDir, 0) != 0) {
-        st.shelf.shelf_dir = reader::kDefaultBooksDir;
+    const auto capabilities = Book_Models().shelf.model
+                                  ? Book_Models().shelf.model->Capabilities()
+                                  : reader::book_screen::ShelfCapabilities{};
+    shelf.shelf_view = capabilities.list_view ? BookReaderPrefsShelfView() : kBookReaderShelfViewCover;
+    shelf.create_login_screen = create_login_screen;
+    shelf.return_to_shelf = nullptr;
+    shelf.display_title = title ? title : Lang::Strings::BOOK_SHELF_TITLE;
+    if (capabilities.requires_sd && (shelf.shelf_dir.empty() || shelf.shelf_dir.rfind(reader::kDefaultBooksDir, 0) != 0)) {
+        shelf.shelf_dir = reader::kDefaultBooksDir;
     }
-    st.shelf.shelf_entries.clear();
-    st.shelf.shelf_title_lbl = nullptr;
-    st.shelf.shelf_view_cover_btn = nullptr;
-    st.shelf.shelf_view_list_btn = nullptr;
+    Book_Models().shelf.entries.clear();
+    shelf.shelf_title_lbl = nullptr;
+    shelf.shelf_view_cover_btn = nullptr;
+    shelf.shelf_view_list_btn = nullptr;
 
     const lv_coord_t body_h = LV_VER_RES - status.height - kFooterH;
-    if (st.shelf.list_page < 0) {
-        st.shelf.list_page = 0;
+    if (shelf.list_page < 0) {
+        shelf.list_page = 0;
     }
 
     lv_obj_t* body = lv_obj_create(scr);
@@ -269,7 +328,7 @@ lv_obj_t* CreateBookshelfScreen() {
     lv_obj_set_style_text_color(title_lbl, lv_color_black(), 0);
     lv_obj_set_flex_grow(title_lbl, 1);
     lv_obj_clear_flag(title_lbl, LV_OBJ_FLAG_CLICKABLE);
-    st.shelf.shelf_title_lbl = title_lbl;
+    shelf.shelf_title_lbl = title_lbl;
 
     lv_obj_t* toggle = lv_obj_create(header);
     lv_obj_remove_style_all(toggle);
@@ -301,8 +360,8 @@ lv_obj_t* CreateBookshelfScreen() {
         lv_obj_clear_flag(lbl, LV_OBJ_FLAG_CLICKABLE);
         return btn;
     };
-    st.shelf.shelf_view_cover_btn = make_view_btn(Lang::Strings::BOOK_VIEW_COVER, OnShelfViewCoverClicked);
-    st.shelf.shelf_view_list_btn = make_view_btn(Lang::Strings::BOOK_VIEW_LIST, OnShelfViewListClicked);
+    shelf.shelf_view_cover_btn = make_view_btn(Lang::Strings::BOOK_VIEW_COVER, OnShelfViewCoverClicked);
+    shelf.shelf_view_list_btn = make_view_btn(Lang::Strings::BOOK_VIEW_LIST, OnShelfViewListClicked);
     // 中间竖线
     lv_obj_t* sep = lv_obj_create(toggle);
     lv_obj_remove_style_all(sep);
@@ -311,6 +370,7 @@ lv_obj_t* CreateBookshelfScreen() {
     lv_obj_set_style_bg_opa(sep, LV_OPA_COVER, 0);
     lv_obj_clear_flag(sep, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_move_to_index(sep, 1);
+    if (!capabilities.list_view) lv_obj_add_flag(toggle, LV_OBJ_FLAG_HIDDEN);
 
     lv_obj_t* list_body = lv_obj_create(body);
     lv_obj_remove_style_all(list_body);
@@ -322,7 +382,7 @@ lv_obj_t* CreateBookshelfScreen() {
     lv_obj_set_style_pad_row(list_body, kShelfRowGap, 0);
     lv_obj_set_style_pad_column(list_body, kShelfColGap, 0);
     Book_DisableScroll(list_body);
-    st.shelf.list_body = list_body;
+    shelf.list_body = list_body;
 
     // 底栏槽：页码与多选共用，不改书籍区高度
     lv_obj_t* foot = lv_obj_create(scr);
@@ -341,21 +401,21 @@ lv_obj_t* CreateBookshelfScreen() {
     lv_label_set_text(page_lbl, "1/1");
     lv_obj_align(page_lbl, LV_ALIGN_CENTER, 0, 0);
     Book_DisableScroll(page_lbl);
-    st.shelf.list_footer = page_lbl;
+    shelf.list_footer = page_lbl;
 
-    st.shelf.multi_bar = lv_obj_create(foot);
-    lv_obj_remove_style_all(st.shelf.multi_bar);
-    lv_obj_set_width(st.shelf.multi_bar, lv_pct(100));
-    lv_obj_set_height(st.shelf.multi_bar, kShelfMultiBtnH);
-    lv_obj_set_style_bg_opa(st.shelf.multi_bar, LV_OPA_TRANSP, 0);
-    lv_obj_set_flex_flow(st.shelf.multi_bar, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(st.shelf.multi_bar, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+    shelf.multi_bar = lv_obj_create(foot);
+    lv_obj_remove_style_all(shelf.multi_bar);
+    lv_obj_set_width(shelf.multi_bar, lv_pct(100));
+    lv_obj_set_height(shelf.multi_bar, kShelfMultiBtnH);
+    lv_obj_set_style_bg_opa(shelf.multi_bar, LV_OPA_TRANSP, 0);
+    lv_obj_set_flex_flow(shelf.multi_bar, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(shelf.multi_bar, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(st.shelf.multi_bar, 10, 0);
-    lv_obj_align(st.shelf.multi_bar, LV_ALIGN_CENTER, 0, 0);
-    Book_DisableScroll(st.shelf.multi_bar);
-    lv_obj_clear_flag(st.shelf.multi_bar, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(st.shelf.multi_bar, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_pad_column(shelf.multi_bar, 10, 0);
+    lv_obj_align(shelf.multi_bar, LV_ALIGN_CENTER, 0, 0);
+    Book_DisableScroll(shelf.multi_bar);
+    lv_obj_clear_flag(shelf.multi_bar, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(shelf.multi_bar, LV_OBJ_FLAG_HIDDEN);
 
     auto make_multi_action = [](lv_obj_t* parent, const char* text, lv_event_cb_t cb) {
         lv_obj_t* btn = lv_obj_create(parent);
@@ -401,30 +461,30 @@ lv_obj_t* CreateBookshelfScreen() {
         lv_obj_clear_flag(dot, LV_OBJ_FLAG_CLICKABLE);
         return dot;
     };
-    make_multi_action(st.shelf.multi_bar, Lang::Strings::COMMON_CANCEL, OnShelfMultiCancel);
-    make_multi_dot(st.shelf.multi_bar);
-    make_multi_action(st.shelf.multi_bar, Lang::Strings::COMMON_SELECT_ALL, OnShelfMultiSelectAll);
-    make_multi_dot(st.shelf.multi_bar);
-    make_multi_action(st.shelf.multi_bar, Lang::Strings::COMMON_REMOVE, OnShelfMultiRemove);
+    make_multi_action(shelf.multi_bar, Lang::Strings::COMMON_CANCEL, OnShelfMultiCancel);
+    make_multi_dot(shelf.multi_bar);
+    make_multi_action(shelf.multi_bar, Lang::Strings::COMMON_SELECT_ALL, OnShelfMultiSelectAll);
+    make_multi_dot(shelf.multi_bar);
+    make_multi_action(shelf.multi_bar, Lang::Strings::COMMON_REMOVE, OnShelfMultiRemove);
 
     // 标题行以下可用高度：封面 3×3 / 列表行数共用
-    st.shelf.shelf_content_h = body_h - kListPad * 2 - kShelfHeaderH - kShelfHeaderGap;
-    if (st.shelf.shelf_content_h < 72) {
-        st.shelf.shelf_content_h = 72;
+    shelf.shelf_content_h = body_h - kListPad * 2 - kShelfHeaderH - kShelfHeaderGap;
+    if (shelf.shelf_content_h < 72) {
+        shelf.shelf_content_h = 72;
     }
 
-    if (st.shelf.shelf_view == kBookReaderShelfViewList) {
+    if (capabilities.list_view && shelf.shelf_view == kBookReaderShelfViewList) {
         ApplyShelfListPageSize();
         ReloadShelfDirListing();
     } else {
-        st.shelf.list_page_size = kShelfCols * kShelfRows;
+        shelf.list_page_size = kShelfCols * kShelfRows;
     }
     RefreshShelfViewToggleUi();
     UpdateShelfTitleLabel();
 
     const lv_coord_t cell_w = ShelfBookWidth();
     const lv_coord_t title_h = ShelfBaseFrontHeight()+UiSy(6)+kShelfCoverCheckSize/2;
-    const lv_coord_t usable = st.shelf.shelf_content_h;
+    const lv_coord_t usable = shelf.shelf_content_h;
     const lv_coord_t cell_budget =
         (usable - kShelfRowGap * (kShelfRows - 1)) / kShelfRows;
     lv_coord_t cover_h = cell_budget - title_h;
@@ -435,9 +495,9 @@ lv_obj_t* CreateBookshelfScreen() {
     if (cover_h < 72) {
         cover_h = 72;
     }
-    st.shelf.shelf_cover_h = cover_h;
+    shelf.shelf_cover_h = cover_h;
 
-    if (!SdCardManager::GetInstance().IsMounted()) {
+    if (capabilities.requires_sd && !SdCardManager::GetInstance().IsMounted()) {
         Book_ShowMessage(list_body, Lang::Strings::BOOK_NO_SD, Book_ListFont());
         VkKey_AttachScreen(scr, kScreenBookshelf, BookAiLongPressDesc(CreateBookshelfScreen));
         return scr;
@@ -445,9 +505,15 @@ lv_obj_t* CreateBookshelfScreen() {
 
     // 当前目录按页加载，不依赖递归书库快照。
     ReloadShelfDirListing();
-    RenderBookshelfPage();
+    RenderBookshelfPage(shelf);
 
     VkKey_AttachScreen(scr, kScreenBookshelf, BookAiLongPressDesc(CreateBookshelfScreen));
     return scr;
+}
+
+lv_obj_t* CreateBookshelfScreen(ShelfUiState& shelf, IPagedShelfModel& model) {
+    std::shared_ptr<reader::book_screen::IShelfModel> non_owning(
+        &model, [](reader::book_screen::IShelfModel*) {});
+    return CreateBookshelfScreen(shelf, std::move(non_owning), nullptr);
 }
 

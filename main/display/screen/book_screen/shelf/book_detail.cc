@@ -24,10 +24,10 @@
 
 lv_obj_t* CreateDetailScreen(int book_index) {
     auto& st = Book_State();
-    if (book_index < 0 || book_index >= static_cast<int>(st.shelf.books.size())) {
+    if (book_index < 0 || book_index >= static_cast<int>(Book_Models().shelf.books.size())) {
         return BookScreen::Create();
     }
-    const reader::BookInfo& info = st.shelf.books[static_cast<size_t>(book_index)];
+    const reader::BookInfo& info = Book_Models().shelf.books[static_cast<size_t>(book_index)];
     {
         std::string book_id;
         if (info.format == reader::BookFormat::kEbook) {
@@ -43,7 +43,6 @@ lv_obj_t* CreateDetailScreen(int book_index) {
     if (st.detail.detail_scr == nullptr) {
         st.detail.detail_cover.Reset();
     }
-    st.detail.detail_format = info.format;
 
     lv_obj_t* scr = lv_obj_create(nullptr);
     lv_obj_set_style_bg_color(scr, lv_color_white(), 0);
@@ -90,7 +89,7 @@ lv_obj_t* CreateDetailScreen(int book_index) {
     lv_obj_set_style_pad_row(body, kDetailSectionGap, 0);
     Book_DisableScroll(body);
 
-    const reader::BookInfo& shown = st.shelf.books[static_cast<size_t>(book_index)];
+    const reader::BookInfo& shown = Book_Models().shelf.books[static_cast<size_t>(book_index)];
     const auto peek = reader::BookSession::PeekProgress(shown.path.c_str());
     const lv_font_t* title_font = fontpack_lv_font_get(30, 4); // 书名加粗
     if (title_font == nullptr) {
@@ -150,7 +149,7 @@ lv_obj_t* CreateDetailScreen(int book_index) {
         reader::BookCoverSidecarAdequate(info.path.c_str(), detail_inner_w, detail_inner_h);
     // 有旁路先出图（哪怕偏小）；不够大再后台升权威档，避免书架看过详情仍干等重解
     const bool preview_ok = BookCoverLoader_TryLoadBookSidecarPreview(
-        st.shelf.books[static_cast<size_t>(book_index)], detail_inner_w, detail_inner_h, st.detail.detail_cover);
+        Book_Models().shelf.books[static_cast<size_t>(book_index)], detail_inner_w, detail_inner_h, st.detail.detail_cover);
     if (preview_ok && !st.detail.detail_cover.empty()) {
         ApplyDetailCoverImage();
     } else {

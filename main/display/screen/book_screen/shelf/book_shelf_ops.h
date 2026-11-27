@@ -36,7 +36,6 @@ void OnShelfFolderClicked(lv_event_t* e);
 /** @brief 列表条目长按（进多选） */
 void OnShelfListEntryLongPressed(lv_event_t* e);
 /** @brief 列表书籍点击打开详情 */
-void OnShelfListBookClicked(lv_event_t* e);
 /** @brief 切换到封面视图 */
 void OnShelfViewCoverClicked(lv_event_t* e);
 /** @brief 切换到列表视图 */

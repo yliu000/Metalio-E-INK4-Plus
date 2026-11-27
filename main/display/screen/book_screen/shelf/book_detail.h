@@ -20,8 +20,8 @@ constexpr uint32_t kDetailCoverWorkerStack = 16 * 1024;
 lv_obj_t* CreateDetailScreen(int book_index);
 /** @brief 恢复详情屏 */
 lv_obj_t* ResumeDetailScreen();
-/** @brief 异步打开详情 */
-void OpenDetailAsync(void* user_data);
+/** @brief 按当前条目的路径排队打开正文 */
+void RequestOpenShelfBook(int index);
 /** @brief 异步返回详情 */
 void BackToDetailAsync(void* user_data);
 /** @brief 清空详情封面控件指针 */

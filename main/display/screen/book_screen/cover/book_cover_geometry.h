@@ -1,7 +1,17 @@
 #pragma once
 #include <algorithm>
+#include "ui_scale.h"
 
 constexpr int kCoverFrameBorder = 4; // Solid cover outline, shared by layout and drawing.
+
+constexpr lv_coord_t kCoverSpineInset = UiSx(6);  // 书脊竖线相对左边框内缩
+constexpr lv_coord_t kShelfCoverCheckSize = UiSx(40); // 封面右上跨边圆圈
+
+/** @brief 封面外框内可用边长 */
+inline int CoverFrameInner(lv_coord_t outer) {
+    const lv_coord_t inset = 2 * kCoverFrameBorder;
+    return static_cast<int>(outer > inset ? outer - inset : 1);
+}
 
 inline int BookCoverCornerRadius(int width,int height) {
     const int maximum=std::min(width,height)/2-2;

@@ -5,6 +5,7 @@
 #include "book_screen/shelf/book_shelf_ops.h"
 #include "book_screen/book_text_util.h"
 #include "book_screen/book_nav.h"
+#include "book_screen/reader/book_reader_body.h"
 
 #include <lvgl.h>
 #include <algorithm>
@@ -15,6 +16,8 @@
 #include <utility>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 #include "assets/lang_config.h"
 #include "reader/reader.h"
@@ -32,31 +35,26 @@ int ShelfSelectedCount() {
 
 bool ShelfItemSelected(int idx) {
     const auto& shelf = Book_State().shelf;
-    if (idx < 0 || idx >= static_cast<int>(shelf.books.size())) {
+    if (idx < 0 || idx >= static_cast<int>(Book_Models().shelf.entries.size())) {
         return false;
     }
-    const auto& path = shelf.books[idx].path;
+    const auto& id = Book_Models().shelf.entries[static_cast<size_t>(idx)].id;
     return std::any_of(shelf.shelf_selected.begin(), shelf.shelf_selected.end(),
-                       [&](const reader::BookDirEntry& entry) { return entry.path == path; });
+                       [&](const std::string& selected) { return selected == id; });
 }
 
 void ToggleShelfItemSelected(int idx) try {
     auto& shelf = Book_State().shelf;
-    if (ShelfDeleteBusy() || shelf.directory_loading || idx < 0 || idx >= static_cast<int>(shelf.books.size())) {
+    if (ShelfDeleteBusy() || shelf.directory_loading || idx < 0 || idx >= static_cast<int>(Book_Models().shelf.entries.size())) {
         return;
     }
-    const auto& book = shelf.books[idx];
+    const auto& id = Book_Models().shelf.entries[static_cast<size_t>(idx)].id;
     const auto found = std::find_if(shelf.shelf_selected.begin(), shelf.shelf_selected.end(),
-                                    [&](const reader::BookDirEntry& entry) { return entry.path == book.path; });
+                                    [&](const std::string& selected) { return selected == id; });
     if (found != shelf.shelf_selected.end()) {
         shelf.shelf_selected.erase(found);
-    } else if (idx < static_cast<int>(shelf.shelf_entries.size())) {
-        shelf.shelf_selected.push_back(shelf.shelf_entries[idx]);
     } else {
-        reader::BookDirEntry entry;
-        entry.path = book.path;
-        entry.book = book;
-        shelf.shelf_selected.push_back(std::move(entry));
+        shelf.shelf_selected.push_back(id);
     }
 } catch (const std::bad_alloc&) {
     ESP_LOGW(TAG, "book selection allocation failed; selection unchanged");
@@ -229,7 +227,7 @@ void PatchShelfVisibleCheckMarks() {
         }
     } else {
         const int start = 0;
-        const int end = std::min(start + st.shelf.list_page_size, static_cast<int>(st.shelf.books.size()));
+        const int end = std::min(start + st.shelf.list_page_size, static_cast<int>(Book_Models().shelf.books.size()));
         for (int i = start; i < end; ++i) {
             PatchShelfRowCheckMark(i);
         }
@@ -260,10 +258,10 @@ void OnShelfMultiSelectAll(lv_event_t* /*e*/) {
     if (st.shelf.directory_loading) {
         return;
     }
-    const int n = static_cast<int>(st.shelf.books.size());
+    const int n = static_cast<int>(Book_Models().shelf.books.size());
     const bool clear =
-        n > 0 && std::all_of(st.shelf.books.begin(), st.shelf.books.end(), [&](const reader::BookInfo& book) {
-            return ShelfItemSelected(static_cast<int>(&book - st.shelf.books.data()));
+        n > 0 && std::all_of(Book_Models().shelf.books.begin(), Book_Models().shelf.books.end(), [&](const reader::BookInfo& book) {
+            return ShelfItemSelected(static_cast<int>(&book - Book_Models().shelf.books.data()));
         });
     for (int i = 0; i < n; ++i) {
         if (ShelfItemSelected(i) == clear) {
@@ -291,7 +289,7 @@ void OnBookRowLongPressed(lv_event_t* e) {
         return;
     }
     const int index = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
-    if (index < 0 || index >= static_cast<int>(st.shelf.books.size())) {
+    if (index < 0 || index >= static_cast<int>(Book_Models().shelf.entries.size())) {
         return;
     }
     if (!st.shelf.shelf_multi) {
@@ -318,5 +316,7 @@ void OnBookRowClicked(lv_event_t* e) {
         RequestShelfCheckMarksPaint();
         return;
     }
-    lv_async_call(OpenDetailAsync, reinterpret_cast<void*>(static_cast<intptr_t>(index)));
+    if (index < 0 || index >= static_cast<int>(Book_Models().shelf.books.size()) ||
+        Book_Models().shelf.books[static_cast<size_t>(index)].path.empty()) return;
+    RequestOpenShelfBook(index);
 }

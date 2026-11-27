@@ -95,14 +95,14 @@ void AsyncPageImageDone(void* user_data) {
         delete msg;
         return;
     }
-    if (st.reader.session && !msg->href.empty()) {
+    if (Book_Models().reader.session && !msg->href.empty()) {
         try {
             reader::RasterImage cache_copy;
             cache_copy.pixels = msg->image->pixels;
             cache_copy.width = msg->image->width;
             cache_copy.height = msg->image->height;
             cache_copy.BindDsc();
-            st.reader.session->SetCachedPageImage(msg->href, msg->max_w, msg->max_h, std::move(cache_copy));
+            Book_Models().reader.session->SetCachedPageImage(msg->href, msg->max_w, msg->max_h, std::move(cache_copy));
         } catch (const std::bad_alloc&) {
             // 缓存分配失败仍显示已解码的当前页。
         }
@@ -291,15 +291,15 @@ void StartPageImageWorker() {
     if (ReaderPageWorkPending()) return;
     auto& st = Book_State();
     if (st.reader.standby_paused) return;
-    if (!st.reader.session) return;
-    if (!st.reader.session->Style().inline_images) return;
-    const bool prefetch = st.reader.session->IsPageImagesMode() &&
+    if (!Book_Models().reader.session) return;
+    if (!Book_Models().reader.session->Style().inline_images) return;
+    const bool prefetch = Book_Models().reader.session->IsPageImagesMode() &&
         st.reader.read_chrome == BookUiState::ReadChrome::kReading;
     if (st.reader.page_image_pending.empty() && !prefetch) return;
     if (st.reader.opening.load() || st.reader.layout_busy.load() ||
-        st.reader.session->LiveRelayoutPending()) return;
+        Book_Models().reader.session->LiveRelayoutPending()) return;
     if (st.reader.chapter_pages_busy.load()) {
-        st.reader.session->AbortChapterPageTable();
+        Book_Models().reader.session->AbortChapterPageTable();
         return;
     }
     if (st.reader.page_image_busy.load()) {
@@ -309,9 +309,9 @@ void StartPageImageWorker() {
     const uint32_t token = st.reader.page_image_token.load();
     auto* ctx = new PageImageWorkerArg{};
     ctx->token = token;
-    ctx->book_path = st.reader.session->Info().path;
-    ctx->format = st.reader.session->Info().format;
-    ctx->session = st.reader.session.get();
+    ctx->book_path = Book_Models().reader.session->Info().path;
+    ctx->format = Book_Models().reader.session->Info().format;
+    ctx->session = Book_Models().reader.session.get();
     if (prefetch) {
         ctx->radius = ctx->session->PageImagePrefetchRadius();
         ctx->frame_w = ctx->session->ViewportWidth(); ctx->frame_h = ctx->session->ViewportHeight();

@@ -186,7 +186,7 @@ BookFontReloadResult PollBookFontReload(bool apply) {
     }
     if (job->selected) BookReaderPrefsSetFontFile(job->file, job->size);
     ClearPreparedFont();
-    const auto& session = Book_State().reader.session;
+    const auto& session = Book_Models().reader.session;
     if (!job->unchanged && !(session && session->IsPageImagesMode())) {
         if (s_retired_ttf || s_retired_ef) {
             TtfRuntimeClose(s_ttf_font);
@@ -231,7 +231,7 @@ bool ReloadBookFont() {
         }
         BookReaderPrefsSetFontFile(s_prepared_file, s_prepared_size);
         ClearPreparedFont();
-        const auto& session = Book_State().reader.session;
+        const auto& session = Book_Models().reader.session;
         if (session && session->IsPageImagesMode()) {
             TtfRuntimeClose(prepared);
             if (prepared_ef) epdfont_close(prepared_ef);
@@ -266,7 +266,7 @@ bool PrewarmPageFont(const reader::Page* page, const std::atomic<bool>* cancelle
         try {
             std::vector<uint32_t> codepoints;
             codepoints.reserve(512);
-            const auto& session = Book_State().reader.session;
+            const auto& session = Book_Models().reader.session;
             const bool vertical = session && session->VerticalWriting();
             for (const auto& item : page->items) {
                 if (item.kind != reader::ContentKind::kText) continue;

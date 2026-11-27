@@ -94,6 +94,7 @@ file(GLOB STANDBY_SCREEN_SRCS
 file(GLOB READER_SRCS
     "${CMAKE_CURRENT_SOURCE_DIR}/reader/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/reader/jpeg/*.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/weread/*.cc"
 )
 
 file(GLOB A2UI_SRCS
@@ -292,6 +293,14 @@ target_link_libraries(${COMPONENT_LIB} PUBLIC
     idf::sdmmc
     idf::app_update
 )
+
+# EPUB 下载使用已随 zlib 提供的 minizip 写入端。
+idf_component_get_property(wr_zlib_dir espressif__zlib COMPONENT_DIR)
+set(wr_zip_dir "${wr_zlib_dir}/zlib/contrib/minizip")
+target_sources(${COMPONENT_LIB} PRIVATE "${wr_zip_dir}/zip.c" "${wr_zip_dir}/ioapi.c")
+set_source_files_properties("${wr_zip_dir}/zip.c" "${wr_zip_dir}/ioapi.c"
+    PROPERTIES COMPILE_DEFINITIONS "USE_FILE32API;NOCRYPT;NO_ADDFILEINEXISTINGZIP")
+set_source_files_properties(weread/weread_download.cc PROPERTIES INCLUDE_DIRECTORIES "${wr_zip_dir}")
 
 # zlib：EPUB/.ebook；freetype：阅读 TTF；esp_new_jpeg：封面/插图
 target_link_libraries(${COMPONENT_LIB} PRIVATE

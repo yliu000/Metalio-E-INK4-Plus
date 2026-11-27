@@ -1,24 +1,73 @@
 #pragma once
 
-#include "reader/weread_service.h"
-#include "shelf_model.h"
+#include "weread/weread_service.h"
+#include "book_screen/book_models.h"
 
+#include <atomic>
+#include <mutex>
 #include <vector>
 
 namespace reader::weread::ui {
 
-/** WeRead-backed implementation of the UI's generic shelf data contract. */
-class WeReadShelfModel final : public IShelfModel {
+/** A single WeRead book adapted to the source-independent book contract. */
+class WeReadBookModel final : public reader::book_screen::IBookModel,
+                              public std::enable_shared_from_this<WeReadBookModel> {
 public:
-    /** Performs blocking remote synchronization and maps results to shelf items. */
-    ShelfLoadResult Load() override;
-
-    std::size_t BookCount() const override { return books_.size(); }
-    const ShelfBook& BookAt(std::size_t index) const override { return books_[index]; }
+    explicit WeReadBookModel(reader::weread::RemoteBook book);
+    const reader::book_screen::BookMetadata& Metadata() const override { return metadata_; }
+    reader::book_screen::ModelResult LoadCover(int max_width, int max_height,
+                                                reader::RasterImage& out,
+                                                const std::atomic<bool>* cancelled = nullptr) override;
+    std::unique_ptr<reader::book_screen::IReaderModel> CreateReaderModel() override;
 
 private:
+    reader::weread::RemoteBook remote_;
+    reader::book_screen::BookMetadata metadata_;
+};
+
+/** WeRead reader session. Prepare downloads an EPUB if needed, then opens it. */
+class WeReadReaderModel final : public reader::book_screen::IReaderModel {
+public:
+    explicit WeReadReaderModel(reader::weread::RemoteBook book);
+    const reader::book_screen::BookMetadata& Metadata() const override { return metadata_; }
+    reader::book_screen::ModelResult Prepare(const reader::BookInfo& requested_info) override;
+    std::unique_ptr<reader::book_screen::IReaderModel> CreateReplacement() const override;
+
+private:
+    static void OnDownloadProgress(int percent, void* context);
+    reader::weread::RemoteBook remote_;
+    reader::book_screen::BookMetadata metadata_;
+};
+
+/** WeRead-backed implementation of the UI's generic shelf data contract. */
+class WeReadShelfModel final : public reader::book_screen::IShelfModel {
+public:
+    reader::book_screen::ShelfCapabilities Capabilities() const override { return {}; }
+
+    void RequestPage(const std::string& container_id, int page, int page_size) override;
+    bool PollPage(reader::book_screen::ShelfPage& page) override;
+    void Cancel() override;
+    int PageCount() const override;
+    bool HasKnownPageCount() const override;
+
+private:
+    struct PageRequest;
+    static void PageWorker(void* context);
+    reader::book_screen::ModelResult Load();
+    void PublishPage(const reader::book_screen::ModelResult& load_result);
+
     WeReadService service_;
-    std::vector<ShelfBook> books_;
+    std::vector<reader::book_screen::ShelfEntry> entries_;
+    mutable std::mutex page_mutex_;
+    reader::book_screen::ShelfPage ready_page_;
+    bool page_ready_ = false;
+    bool page_loading_ = false;
+    bool page_count_known_ = false;
+    bool page_worker_alive_ = false;
+    bool page_cancelled_ = false;
+    std::atomic<uint32_t> page_generation_{0};
+    int latest_page_ = 0;
+    int latest_page_size_ = 9;
 };
 
 }  // namespace reader::weread::ui

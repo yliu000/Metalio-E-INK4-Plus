@@ -1,3 +1,4 @@
+#include "paged_shelf_model.h"
 #include "book_screen/book_screen_priv.h"
 #include "book_screen/shelf/book_shelf_ops.h"
 
@@ -331,7 +332,7 @@ static void ShelfDeleteTick(lv_timer_t*) try {
         const auto& path = work->entries[i].path;
         shelf.shelf_selected.erase(
             std::remove_if(shelf.shelf_selected.begin(), shelf.shelf_selected.end(),
-                           [&](const reader::BookDirEntry& entry) { return entry.path == path; }),
+                           [&](const std::string& selected) { return selected == path; }),
             shelf.shelf_selected.end());
     }
     if (lv_screen_active() != work->screen || StandbyScreen::IsActive()) {
@@ -357,13 +358,41 @@ static void ShelfDeleteTick(lv_timer_t*) try {
 
 void StartShelfDelete() try {
     auto& shelf = Book_State().shelf;
+    if (!Book_Models().shelf.model || !Book_Models().shelf.model->Capabilities().delete_books) return;
     if (ShelfDeleteBusy() || shelf.directory_loading || shelf.shelf_selected.empty() || StandbyScreen::IsActive()) {
         return;
     }
     auto work = std::make_unique<ShelfDeleteWork>();
     work->screen = shelf.list_scr;
     work->directory = shelf.shelf_dir;
-    work->entries = shelf.shelf_selected;
+    work->entries.reserve(shelf.shelf_selected.size());
+    for (const auto& path : shelf.shelf_selected) {
+        const auto found = std::find_if(Book_Models().shelf.entries.begin(), Book_Models().shelf.entries.end(),
+                                        [&](const reader::book_screen::ShelfEntry& entry) { return entry.id == path; });
+        if (found != Book_Models().shelf.entries.end()) {
+            reader::BookDirEntry local_entry;
+            local_entry.path = found->id;
+            local_entry.name = found->title;
+            local_entry.kind = found->kind == reader::book_screen::ShelfEntry::Kind::kFolder
+                                   ? reader::BookDirEntry::Kind::kFolder
+                                   : reader::BookDirEntry::Kind::kBook;
+            if (found->book) {
+                const auto& metadata = found->book->Metadata();
+                local_entry.book.path = metadata.local_path;
+                local_entry.book.title = metadata.title;
+                local_entry.book.author = metadata.author;
+                local_entry.book.format = metadata.format;
+                local_entry.book.file_size = metadata.file_size;
+                local_entry.book.mtime = metadata.modified_at;
+            }
+            work->entries.push_back(std::move(local_entry));
+            continue;
+        }
+        reader::BookDirEntry entry;
+        entry.path = path;
+        entry.book.path = path;
+        work->entries.push_back(std::move(entry));
+    }
     work->removed.resize(work->entries.size(), 0);
     work->started_us = esp_timer_get_time();
     s_delete_timer = lv_timer_create(ShelfDeleteTick, 100, nullptr);

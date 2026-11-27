@@ -25,6 +25,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <utility>
 #include <unistd.h>
 #include <esp_log.h>
 #include <esp_heap_caps.h>
@@ -49,10 +51,14 @@ struct OpenProgressMsg {
 struct OpenDoneMsg {
     uint32_t token = 0;
     bool ok = false;
+    std::string model_error;
 };
 
 struct OpenWorkerArg {
     uint32_t token = 0;
+    // opening 保证模型在 UI 收到完成消息前一直存活。
+    reader::book_screen::IReaderModel* model;
+    const std::atomic<uint32_t>* active_token;
     reader::BookInfo info;  // 拷贝，避免 Create 重建书库时 vector 失效
 };
 
@@ -179,10 +185,16 @@ static void AsyncOpenDone(void* user_data) {
         return;
     }
 
-    if (!msg->ok || !st.reader.session || !st.reader.session->IsOpen()) {
+    if (!msg->ok || !Book_Models().reader.session || !Book_Models().reader.session->IsOpen()) {
         EndReadingTimeTracking();
         ReleaseBookFont();
-        const auto error = st.reader.session ? st.reader.session->Error() : reader::BookReadError::kInvalidData;
+        if (!msg->model_error.empty()) {
+            ESP_LOGW(TAG, "book_open failed during model preparation: %s", msg->model_error.c_str());
+            Book_ShowMessage(st.reader.content, msg->model_error.c_str());
+            delete msg;
+            return;
+        }
+        const auto error = Book_Models().reader.session ? Book_Models().reader.session->Error() : reader::BookReadError::kInvalidData;
         const char* message = Lang::Strings::BOOK_OPEN_FAILED_DATA;
         switch (error) {
             case reader::BookReadError::kFileIo: message = Lang::Strings::BOOK_OPEN_FAILED_IO; break;
@@ -198,14 +210,14 @@ static void AsyncOpenDone(void* user_data) {
     }
 
     // 文档元数据回写书库，下次详情秒开可见 OPF 书名/作者
-    if (st.shelf.selected >= 0 && st.shelf.selected < static_cast<int>(st.shelf.books.size()) &&
-        st.shelf.books[static_cast<size_t>(st.shelf.selected)].path == st.reader.session->Info().path) {
-        auto& bi = st.shelf.books[static_cast<size_t>(st.shelf.selected)];
-        if (!st.reader.session->Title().empty()) {
-            bi.title = st.reader.session->Title();
+    if (st.shelf.selected >= 0 && st.shelf.selected < static_cast<int>(Book_Models().shelf.books.size()) &&
+        Book_Models().shelf.books[static_cast<size_t>(st.shelf.selected)].path == Book_Models().reader.session->Info().path) {
+        auto& bi = Book_Models().shelf.books[static_cast<size_t>(st.shelf.selected)];
+        if (!Book_Models().reader.session->Title().empty()) {
+            bi.title = Book_Models().reader.session->Title();
         }
-        if (!st.reader.session->Author().empty()) {
-            bi.author = st.reader.session->Author();
+        if (!Book_Models().reader.session->Author().empty()) {
+            bi.author = Book_Models().reader.session->Author();
         }
     }
 
@@ -220,27 +232,33 @@ static void AsyncOpenDone(void* user_data) {
 
 void OpenBookWorker(void* arg) {
     auto* ctx = static_cast<OpenWorkerArg*>(arg);
-    auto& st = Book_State();
     bool ok = false;
+    std::string model_error;
 
-    const uint32_t token_now = st.reader.open_token.load();
+    const uint32_t token_now = ctx->active_token->load();
     ESP_LOGI(TAG, "book_open worker start token=%u fmt=%d path=%s",
              static_cast<unsigned>(ctx->token), static_cast<int>(ctx->info.format),
              ctx->info.path.c_str());
 
-    if (st.reader.session == nullptr) {
+    if (ctx->model == nullptr) {
         ESP_LOGE(TAG, "book_open skip: session null");
     } else if (ctx->token != token_now) {
         ESP_LOGW(TAG, "book_open skip: token stale %u!=%u", static_cast<unsigned>(ctx->token),
                  static_cast<unsigned>(token_now));
     } else {
         sd_access::Permit permit;
-        st.reader.session->SetOpenProgress(OnOpenProgress,
+        ctx->model->SetOpenProgress(OnOpenProgress,
                                            reinterpret_cast<void*>(static_cast<uintptr_t>(ctx->token)));
-        ok = st.reader.session->Open(ctx->info);
-        st.reader.session->SetOpenProgress(nullptr, nullptr);
+        const auto result = ctx->model->Prepare(ctx->info);
+        ok = static_cast<bool>(result);
+        if (!ok) model_error = result.message;
+        if (!ok) {
+            ESP_LOGW(TAG, "book_open model preparation failed code=%d message=%s",
+                     static_cast<int>(result.code), result.message.c_str());
+        }
+        ctx->model->SetOpenProgress(nullptr, nullptr);
         // 打开路径统一补旁路封面，供书架/详情/目录取用（失败不阻断阅读）
-        if (ok && ctx->token == st.reader.open_token.load() &&
+        if (ok && ctx->token == ctx->active_token->load() &&
             (ctx->info.format == reader::BookFormat::kEbook ||
              ctx->info.format == reader::BookFormat::kEpub)) {
             char sidecar[SD_FILE_PATH_CAPACITY];
@@ -256,6 +274,7 @@ void OpenBookWorker(void* arg) {
     auto* done = new OpenDoneMsg{};
     done->token = ctx->token;
     done->ok = ok;
+    done->model_error = std::move(model_error);
     // 无锁投递：Tick 持锁后先 BookDrainPendingOpenDone，再跑 timer_handler
     OpenDoneMsg* stale = s_pending_open_done.exchange(done, std::memory_order_acq_rel);
     if (stale != nullptr) {
@@ -265,20 +284,15 @@ void OpenBookWorker(void* arg) {
     vTaskDeleteWithCaps(nullptr);
 }
 
-void StartOpenWorker(int book_index) {
+void StartOpenWorker(const reader::BookInfo& info) {
     auto& st = Book_State();
     if (st.reader.standby_paused) return;
     if (st.reader.opening.load()) {
-        const char* path = (book_index >= 0 && book_index < static_cast<int>(st.shelf.books.size()))
-                               ? st.shelf.books[static_cast<size_t>(book_index)].path.c_str()
-                               : "-";
-        ESP_LOGW(TAG, "StartOpenWorker ignored: already opening token=%u req_idx=%d path=%s",
-                 static_cast<unsigned>(st.reader.open_token.load()), book_index, path);
+        ESP_LOGW(TAG, "StartOpenWorker busy path=%s", info.path.c_str());
         return;
     }
-    if (book_index < 0 || book_index >= static_cast<int>(st.shelf.books.size()) || !st.reader.session) {
-        ESP_LOGE(TAG, "StartOpenWorker bad state idx=%d books=%u session=%d", book_index,
-                 static_cast<unsigned>(st.shelf.books.size()), st.reader.session ? 1 : 0);
+    if (info.path.empty() || !Book_Models().reader.session) {
+        ESP_LOGE(TAG, "StartOpenWorker missing book or session");
         Book_ShowMessage(st.reader.content, Lang::Strings::BOOK_OPEN_FAILED);
         return;
     }
@@ -286,12 +300,14 @@ void StartOpenWorker(int book_index) {
     const uint32_t token = st.reader.open_token.fetch_add(1) + 1;
     st.reader.opening.store(true);
     st.reader.deferred_cleanup = false;
-    st.reader.opening_format = st.shelf.books[static_cast<size_t>(book_index)].format;
+    st.reader.opening_format = info.format;
     ShowOpenProgress(0);
 
     auto* ctx = new OpenWorkerArg{};
     ctx->token = token;
-    ctx->info = st.shelf.books[static_cast<size_t>(book_index)];
+    ctx->info = info;
+    ctx->model = Book_Models().reader.session.get();
+    ctx->active_token = &st.reader.open_token;
     ESP_LOGI(TAG, "StartOpenWorker token=%u fmt=%d path=%s", static_cast<unsigned>(token),
              static_cast<int>(ctx->info.format), ctx->info.path.c_str());
     BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
@@ -312,7 +328,7 @@ void StartOpenWorker(int book_index) {
 void StartReadAsync(void* user_data) {
     const int index = static_cast<int>(reinterpret_cast<intptr_t>(user_data));
     auto& st = Book_State();
-    if (index < 0 || index >= static_cast<int>(st.shelf.books.size())) {
+    if (index < 0 || index >= static_cast<int>(Book_Models().shelf.books.size())) {
         return;
     }
     // 编排/打开 worker 仍握旧 session：勿 CreateReaderScreen 拆掉
@@ -322,10 +338,18 @@ void StartReadAsync(void* user_data) {
     }
     st.shelf.selected = index;
     ESP_LOGI(TAG, "start read idx=%d path=%s", index,
-             st.shelf.books[static_cast<size_t>(index)].path.c_str());
+             Book_Models().shelf.books[static_cast<size_t>(index)].path.c_str());
     CancelDetailCoverLoad();
     // 勿在此 Reset detail_cover：旧详情屏异步删除前仍引用封面缓冲
-    ScreenLoadReplace(CreateReaderScreen(st.shelf.books[static_cast<size_t>(index)]));
+    const auto& shelf = Book_Models().shelf;
+    const auto& info = shelf.books[index];
+    if (std::strcmp(VkKey_ActiveScreen(), kScreenBookshelf) == 0) {
+        if (index >= static_cast<int>(shelf.entries.size()) || !shelf.entries[index].book) return;
+        // 微信书的 local_path 在首次下载前就已生成，打开方式由书架条目的模型决定。
+        ScreenLoadReplace(CreateReaderScreen(info, shelf.entries[index].book->CreateReaderModel()));
+        return;
+    }
+    ScreenLoadReplace(CreateReaderScreen(info));
 }
 
 void BackToLibraryAsync(void* /*user_data*/) {
@@ -334,7 +358,8 @@ void BackToLibraryAsync(void* /*user_data*/) {
     // Create / CreateBookshelf 统一收尾正文 session / SD 字库（含 opening 中途离开的 deferred）。
     // detail_scr / cover 由详情屏 LV_EVENT_DELETE 清理，勿在此 Reset。
     if (Book_State().shelf.back_root == BookUiState::NavRoot::kShelf) {
-        ScreenLoadReplace(CreateBookshelfScreen());
+        auto create = Book_State().shelf.return_to_shelf;
+        ScreenLoadReplace(create ? create() : CreateBookshelfScreen());
     } else {
         ScreenLoadReplace(BookScreen::Create());
     }
@@ -345,22 +370,25 @@ void BackToDetailAsync(void* /*user_data*/) {
     BackToLibraryAsync(nullptr);
 }
 
-void OpenDetailAsync(void* user_data) {
-    CancelListCoverFill();
-    CancelShelfDirectory();
-    const int index = static_cast<int>(reinterpret_cast<intptr_t>(user_data));
-    auto& st = Book_State();
-    if (index < 0 || index >= static_cast<int>(st.shelf.books.size())) {
-        return;
-    }
-    st.shelf.selected = index;
-    const char* screen = VkKey_ActiveScreen();
-    if (screen != nullptr && std::strcmp(screen, kScreenBookshelf) == 0) {
-        st.shelf.back_root = BookUiState::NavRoot::kShelf;
-    } else {
-        st.shelf.back_root = BookUiState::NavRoot::kHome;
-    }
-    StartReadAsync(user_data);
+void RequestOpenShelfBook(int index) {
+    if (index < 0 || index >= static_cast<int>(Book_Models().shelf.books.size())) return;
+    // LVGL 延迟到下一轮才切屏。页内容可能已更换，回调需重新按路径定位。
+    struct Selection { lv_obj_t* origin; std::string path; };
+    auto selection = std::make_unique<Selection>(Selection{lv_screen_active(), Book_Models().shelf.books[index].path});
+    const auto result = lv_async_call([](void* raw) {
+        std::unique_ptr<Selection> selected(static_cast<Selection*>(raw));
+        if (lv_screen_active() != selected->origin) return;
+        const int current = FindBookIndexByPath(selected->path);
+        if (current < 0) return;
+        auto& shelf = Book_State().shelf;
+        if (shelf.directory_loading && std::strcmp(VkKey_ActiveScreen(), kScreenBookshelf) == 0) return;
+        CancelListCoverFill();
+        CancelShelfDirectory();
+        shelf.back_root = std::strcmp(VkKey_ActiveScreen(), kScreenBookshelf) == 0
+                            ? BookUiState::NavRoot::kShelf : BookUiState::NavRoot::kHome;
+        StartReadAsync(reinterpret_cast<void*>(static_cast<intptr_t>(current)));
+    }, selection.get());
+    if (result == LV_RESULT_OK) selection.release();
 }
 
 void OpenBookshelfAsync(void* /*user_data*/) {
@@ -379,13 +407,13 @@ void OnContinueReadingClicked(lv_event_t* e) {
         WarnReaderWorkersBusy("home continue CTA");
         return;
     }
-    if (index < 0 || index >= static_cast<int>(st.shelf.books.size())) {
+    if (index < 0 || index >= static_cast<int>(Book_Models().shelf.books.size())) {
         ESP_LOGW(TAG, "home continue CTA bad index=%d books=%u", index,
-                 static_cast<unsigned>(st.shelf.books.size()));
+                 static_cast<unsigned>(Book_Models().shelf.books.size()));
         return;
     }
     ESP_LOGI(TAG, "home continue CTA idx=%d path=%s", index,
-             st.shelf.books[static_cast<size_t>(index)].path.c_str());
+             Book_Models().shelf.books[static_cast<size_t>(index)].path.c_str());
     st.shelf.back_root = BookUiState::NavRoot::kHome;
     st.shelf.selected = index;
     lv_async_call(StartReadAsync, reinterpret_cast<void*>(static_cast<intptr_t>(index)));
@@ -405,13 +433,13 @@ void OnDetailStartClicked(lv_event_t* /*e*/) {
         WarnReaderWorkersBusy("detail continue CTA");
         return;
     }
-    if (st.shelf.selected < 0 || st.shelf.selected >= static_cast<int>(st.shelf.books.size())) {
+    if (st.shelf.selected < 0 || st.shelf.selected >= static_cast<int>(Book_Models().shelf.books.size())) {
         ESP_LOGW(TAG, "detail continue CTA bad sel=%d books=%u", st.shelf.selected,
-                 static_cast<unsigned>(st.shelf.books.size()));
+                 static_cast<unsigned>(Book_Models().shelf.books.size()));
         return;
     }
     ESP_LOGI(TAG, "detail continue CTA sel=%d path=%s", st.shelf.selected,
-             st.shelf.books[static_cast<size_t>(st.shelf.selected)].path.c_str());
+             Book_Models().shelf.books[static_cast<size_t>(st.shelf.selected)].path.c_str());
     lv_async_call(StartReadAsync, reinterpret_cast<void*>(static_cast<intptr_t>(st.shelf.selected)));
 }
 
@@ -419,7 +447,7 @@ void DispatchTapZoneAction(BookTapZoneAction action) {
     if (action == BookTapZoneAction::kPrev || action == BookTapZoneAction::kNext)
         ReaderAutoTurnManualInput();
     auto& st = Book_State();
-    if (st.reader.opening.load() || !st.reader.session || !st.reader.session->IsOpen()) {
+    if (st.reader.opening.load() || !Book_Models().reader.session || !Book_Models().reader.session->IsOpen()) {
         return;
     }
     if (st.reader.read_chrome != BookUiState::ReadChrome::kReading) {

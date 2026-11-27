@@ -159,7 +159,7 @@ void RenderReaderPage() {
     } } auto_turn_reset;
     if (ConsumeReaderAutoTurnRequest()) RequestReaderNavigation(reader::BookSession::NavigationKind::kDelta, 1);
     auto& st = Book_State();
-    if (st.reader.content == nullptr || !st.reader.session) {
+    if (st.reader.content == nullptr || !Book_Models().reader.session) {
         s_reader_first_paint = false;
         return;
     }
@@ -185,14 +185,14 @@ void RenderReaderPage() {
     // 目录等会把 content 设成 flex；正文用绝对坐标居中，必须关掉 layout
     lv_obj_set_style_layout(st.reader.content, LV_LAYOUT_NONE, 0);
 
-    const bool page_images = st.reader.session->IsPageImagesMode();
-    const lv_coord_t vw = st.reader.session->ViewportWidth();
-    const lv_coord_t vh = st.reader.session->ViewportHeight();
+    const bool page_images = Book_Models().reader.session->IsPageImagesMode();
+    const lv_coord_t vw = Book_Models().reader.session->ViewportWidth();
+    const lv_coord_t vh = Book_Models().reader.session->ViewportHeight();
     const bool viewport_changed = vw != st.reader.viewport_w || vh != st.reader.viewport_h;
     // 分页视口与当前几何不一致：重排（宽或高任一过期都会让末行挤进底栏 / 行宽偏短）
     if (st.reader.viewport_w > 40 && st.reader.viewport_h > 40 && vw > 40 && vh > 40 &&
         viewport_changed && !st.reader.opening.load() &&
-        !st.reader.layout_busy.load() && !st.reader.session->LiveRelayoutPending()) {
+        !st.reader.layout_busy.load() && !Book_Models().reader.session->LiveRelayoutPending()) {
         ESP_LOGW(TAG, "viewport mismatch session=%dx%d ui=%dx%d → relayout",
                  static_cast<int>(vw), static_cast<int>(vh),
                  static_cast<int>(st.reader.viewport_w), static_cast<int>(st.reader.viewport_h));
@@ -202,10 +202,10 @@ void RenderReaderPage() {
 
     // 视口尚未生效或章节仍在重排时，不能把旧页按新方向重新绘制。
     if (st.reader.layout_again || viewport_changed ||
-        (st.reader.session->Info().format != reader::BookFormat::kTxt &&
-         st.reader.session->LiveRelayoutPending() && !st.reader.session->NeedsCurrentPagePreview() &&
-         !st.reader.session->HasCurrentPagePreview())) {
-        if (!ReaderWorkersBusy() && st.reader.session->Error() != reader::BookReadError::kNone) {
+        (Book_Models().reader.session->Info().format != reader::BookFormat::kTxt &&
+         Book_Models().reader.session->LiveRelayoutPending() && !Book_Models().reader.session->NeedsCurrentPagePreview() &&
+         !Book_Models().reader.session->HasCurrentPagePreview())) {
+        if (!ReaderWorkersBusy() && Book_Models().reader.session->Error() != reader::BookReadError::kNone) {
             Book_ShowMessage(st.reader.content, Lang::Strings::BOOK_PAGE_LOAD_FAILED);
         } else {
             ShowReaderPageLoading();
@@ -222,7 +222,7 @@ void RenderReaderPage() {
         ~RetiredFontRelease() { ReleaseRetiredBookFont(); }
     } release_font;
     CancelPageImageLoad();
-    const reader::Page* page = st.reader.session->CurrentPageData();
+    const reader::Page* page = Book_Models().reader.session->CurrentPageData();
     const bool reuse_raster = page && !page_images && BookReaderPrefsBackground() == 0 &&
         reader::PageIsTextOnly(*page) && st.reader.text_raster_image &&
         lv_obj_is_valid(st.reader.text_raster_image) && lv_obj_get_child_count(st.reader.content) == 1 &&
@@ -285,8 +285,8 @@ void RenderReaderPage() {
         }, LV_EVENT_DELETE, owner);
     }
     st.reader.background_mode = background;
-    const int spacing_percent = st.reader.session->LineSpacingPercent();
-    const lv_coord_t para_gap = st.reader.session->ParaGap();
+    const int spacing_percent = Book_Models().reader.session->LineSpacingPercent();
+    const lv_coord_t para_gap = Book_Models().reader.session->ParaGap();
 
     const auto attach_image = [&](lv_obj_t* parent, const reader::PageItem& item, int col_w, int top) {
         const int img_h = item.image_h;
@@ -299,7 +299,7 @@ void RenderReaderPage() {
         Book_DisableScroll(slot);
 
         reader::RasterImage cached;
-        if (st.reader.session->TryCopyCachedPageImage(item.image_href, item.image_w, img_h, cached) && !cached.empty()) {
+        if (Book_Models().reader.session->TryCopyCachedPageImage(item.image_href, item.image_w, img_h, cached) && !cached.empty()) {
             auto* heap_img = new reader::RasterImage(std::move(cached));
             AttachPageImageToSlot(slot, heap_img, true);
         } else {
@@ -386,7 +386,7 @@ void RenderReaderPage() {
         AttachReadBodyInput(st.reader.content);
     }
     const lv_coord_t col_w = page_images ? max_w
-        : reader::PageTextColumnWidth(*page, book_font, max_w, st.reader.session->Style());
+        : reader::PageTextColumnWidth(*page, book_font, max_w, Book_Models().reader.session->Style());
     const lv_coord_t col_x = content_area.x1 + (max_w - col_w) / 2;
 
     lv_obj_t* col = lv_obj_create(st.reader.content);
@@ -400,8 +400,8 @@ void RenderReaderPage() {
     lv_obj_clear_flag(col, LV_OBJ_FLAG_CLICKABLE);
     Book_DisableScroll(col);
 
-    const auto lines = reader::MakeTextLineLayout(book_font, content_h, spacing_percent, false, st.reader.session->Style().line_gap);
-    lv_obj_set_style_text_letter_space(col, st.reader.session->Style().letter_gap, 0);
+    const auto lines = reader::MakeTextLineLayout(book_font, content_h, spacing_percent, false, Book_Models().reader.session->Style().line_gap);
+    lv_obj_set_style_text_letter_space(col, Book_Models().reader.session->Style().letter_gap, 0);
     int row_index = 0;
     bool prev_chapter_title = false;
     for (const auto& item : page->items) {
@@ -414,7 +414,7 @@ void RenderReaderPage() {
                     ? static_cast<lv_coord_t>(para_gap + reader::kReaderChapterTitleAfterGap)
                     : para_gap;
             reader::CreatePageTextLabel(col, item, col_w, book_font, lines, row_index, gap,
-                [](lv_obj_t* label) { AttachReaderUnderline(label, BookReaderPrefsUnderlineMode()); }, st.reader.session->Style().indent_chars);
+                [](lv_obj_t* label) { AttachReaderUnderline(label, BookReaderPrefsUnderlineMode()); }, Book_Models().reader.session->Style().indent_chars);
             prev_chapter_title = item.chapter_title;
         } else {
             prev_chapter_title = false;
@@ -435,7 +435,16 @@ void RenderReaderPage() {
 }
 
 lv_obj_t* CreateReaderScreen(const reader::BookInfo& info) {
+    return CreateReaderScreen(info, std::make_unique<reader::book_screen::LocalReaderModel>(info));
+}
+
+lv_obj_t* CreateReaderScreen(const reader::BookInfo& info,
+                             std::unique_ptr<reader::book_screen::IReaderModel> model) {
     auto& st = Book_State();
+    if (!model) {
+        ESP_LOGE(TAG, "CreateReaderScreen called without a reader model");
+        return BookScreen::Create();
+    }
     // 硬护栏：layout/open worker 仍用旧 session 时禁止 make_unique 拆掉（UAF）
     if (ReaderWorkersBusy()) {
         WarnReaderWorkersBusy("CreateReaderScreen");
@@ -456,8 +465,9 @@ lv_obj_t* CreateReaderScreen(const reader::BookInfo& info) {
         st.reader.deferred_cleanup = true;
         return BookScreen::Create();
     }
-    st.reader.session = std::make_unique<reader::BookSession>();
-    BindSessionLayoutPrefs(*st.reader.session);
+    Book_Models().reader.current_book = info;
+    Book_Models().reader.session = std::move(model);
+    BindSessionLayoutPrefs(*Book_Models().reader.session);
     st.reader.opening_format = info.format;
 
     st.reader.background_layer = nullptr;
@@ -558,11 +568,11 @@ lv_obj_t* CreateReaderScreen(const reader::BookInfo& info) {
     ApplyReaderPageGeometry(ReaderGeomMode::kImmersive);
     ApplyReaderChromeSize();
     SyncFooterClockTimer();
-    st.reader.session->SetViewport(st.reader.viewport_w, st.reader.viewport_h);
+    Book_Models().reader.session->SetViewport(st.reader.viewport_w, st.reader.viewport_h);
     ScreenSetIsHome(false);
     // factory=ResumeReader：进百问压栈后返回依 .pos 续读；短按 HOME 回详情
     VkKey_AttachScreen(scr, kScreenRead, BookAiLongPressDesc(ResumeReaderScreen));
-    StartOpenWorker(st.shelf.selected);
+    StartOpenWorker(Book_Models().reader.current_book);
     return scr;
 }
 

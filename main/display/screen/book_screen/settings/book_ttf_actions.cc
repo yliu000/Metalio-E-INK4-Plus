@@ -175,7 +175,7 @@ void OnTtfMultiRemove(lv_event_t* e) {
     }
     if (BookReaderPrefsFontSize() > 0 &&
         std::find(files.begin(), files.end(), BookReaderPrefsFontFile()) != files.end()) {
-        if (!st.reader.session || !st.reader.session->IsOpen() || st.reader.standby_paused ||
+        if (!Book_Models().reader.session || !Book_Models().reader.session->IsOpen() || st.reader.standby_paused ||
             st.reader.viewport_w <= 0 || st.reader.viewport_h <= 0) {
             return;
         }

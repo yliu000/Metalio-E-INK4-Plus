@@ -92,14 +92,14 @@ bool BookPageRepeatStep(int page_delta) {
         return false;
     }
 
-    if (std::strcmp(screen, kScreenRead) != 0 || st.reader.opening.load() || !st.reader.session ||
-        !st.reader.session->IsOpen()) {
+    if (std::strcmp(screen, kScreenRead) != 0 || st.reader.opening.load() || !Book_Models().reader.session ||
+        !Book_Models().reader.session->IsOpen()) {
         return false;
     }
 
     if (st.reader.read_chrome == BookUiState::ReadChrome::kToc) {
         const int pages =
-            std::max(1, (st.reader.session->TocCount() + st.reader.toc_page_size - 1) /
+            std::max(1, (Book_Models().reader.session->TocCount() + st.reader.toc_page_size - 1) /
                             std::max(1, st.reader.toc_page_size));
         int next = st.reader.toc_list_page + page_delta;
         const int last = std::max(0, pages - 1);
@@ -124,7 +124,7 @@ bool BookPageRepeatStep(int page_delta) {
     if (!QueueReaderPageTurn(page_delta)) {
         return false;
     }
-    return page_delta < 0 ? st.reader.session->HasPrevPage() : st.reader.session->HasNextPage();
+    return page_delta < 0 ? Book_Models().reader.session->HasPrevPage() : Book_Models().reader.session->HasNextPage();
 }
 
 static bool CancelBookBatchForKey(const char* key) {
@@ -229,7 +229,7 @@ bool BookScreen::OnVkKey(const char* key_name) {
         if (st.reader.opening.load()) {
             return true;  // 解析中：翻页键无效；HOME 已在上方处理
         }
-        if (!st.reader.session || !st.reader.session->IsOpen()) {
+        if (!Book_Models().reader.session || !Book_Models().reader.session->IsOpen()) {
             // 打开失败页：上一页回详情
             if (std::strcmp(key_name, "vk_prev") == 0) {
                 BookLvAsync(BackToDetailAsync);
@@ -260,7 +260,7 @@ bool BookScreen::OnVkKey(const char* key_name) {
         // 目录列表：vk 翻列表页
         if (st.reader.read_chrome == BookUiState::ReadChrome::kToc) {
             const int pages =
-                std::max(1, (st.reader.session->TocCount() + st.reader.toc_page_size - 1) /
+                std::max(1, (Book_Models().reader.session->TocCount() + st.reader.toc_page_size - 1) /
                                 std::max(1, st.reader.toc_page_size));
             if (std::strcmp(key_name, "vk_prev") == 0) {
                 if (st.reader.toc_list_page > 0) {
@@ -387,7 +387,7 @@ void BookScreen::OnEnterStandby() {
     st.reader.chapter_pages_token.fetch_add(1);
     CancelPageImageLoad();
     // 打开任务独占 session，先让其完成，避免同时修改尚未建好的文档状态。
-    if (st.reader.session && !st.reader.opening.load()) st.reader.session->SetBackgroundPaused(true);
+    if (Book_Models().reader.session && !st.reader.opening.load()) Book_Models().reader.session->SetBackgroundPaused(true);
     st.reader.layout_again = st.reader.layout_again || st.reader.layout_debounce_timer != nullptr || BookFontReloadBusy();
     st.reader.layout_reload_font = st.reader.layout_reload_font || st.reader.layout_debounce_reload_font || BookFontReloadBusy();
     CancelLayoutDebounce();
@@ -406,18 +406,18 @@ void BookScreen::PollStandbyWork() {
         // 壁纸加载提示仍需绘制底层页面；内容就绪后才允许关闭其字体资源。
         if (!StandbyScreen::IsPaintReady()) return;
         if (!st.reader.standby_detached) {
-            if (st.reader.session) st.reader.session->DetachSdHandles();
+            if (Book_Models().reader.session) Book_Models().reader.session->DetachSdHandles();
             ReleaseBookFont(false);
             st.reader.standby_detached = true;
             s_reader_standby_hold.reset();
         }
         return;
     }
-    if (st.reader.session && st.reader.session->IsOpen()) {
+    if (Book_Models().reader.session && Book_Models().reader.session->IsOpen()) {
         EnsureBookFont();
-        if (st.reader.standby_detached) st.reader.session->ReattachSdHandles();
-        st.reader.session->SetFont(BookLayoutFont(), BookFont());
-        st.reader.session->SetBackgroundPaused(false);
+        if (st.reader.standby_detached) Book_Models().reader.session->ReattachSdHandles();
+        Book_Models().reader.session->SetFont(BookLayoutFont(), BookFont());
+        Book_Models().reader.session->SetBackgroundPaused(false);
     }
     st.reader.standby_paused = st.reader.standby_detached = false;
     const bool return_to_ttf = s_ttf_return_after_standby;
@@ -425,7 +425,7 @@ void BookScreen::PollStandbyWork() {
     if (st.reader.read_chrome == BookUiState::ReadChrome::kSettings && st.settings.reader_tab == 1)
         StartReadFontScan();
     s_reader_standby_hold.reset();
-    if (st.reader.deferred_cleanup || !st.reader.session || !st.reader.session->IsOpen() ||
+    if (st.reader.deferred_cleanup || !Book_Models().reader.session || !Book_Models().reader.session->IsOpen() ||
         !st.reader.read_scr || !lv_obj_is_valid(st.reader.read_scr)) return;
     ResumeReadingTimeAfterStandby();
     UpdateReadFooter();

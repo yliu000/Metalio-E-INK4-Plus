@@ -27,7 +27,7 @@ void ApplyReaderLayoutLive(bool reload_font) {
         st.reader.layout_reload_font = st.reader.layout_reload_font || reload_font || BookFontReloadBusy();
         return;
     }
-    if (st.reader.prefs_reopen_pending || st.reader.opening.load() || !st.reader.session || !st.reader.session->IsOpen()) {
+    if (st.reader.prefs_reopen_pending || st.reader.opening.load() || !Book_Models().reader.session || !Book_Models().reader.session->IsOpen()) {
         return;
     }
     if (st.reader.viewport_w <= 0 || st.reader.viewport_h <= 0) {
@@ -38,8 +38,8 @@ void ApplyReaderLayoutLive(bool reload_font) {
         CancelReaderPageWork();
         st.reader.layout_again = true;
         st.reader.layout_reload_font = st.reader.layout_reload_font || reload_font || BookFontReloadBusy();
-        st.reader.session->AbortTxtPaginate();
-        st.reader.session->AbortChapterPageTable();
+        Book_Models().reader.session->AbortTxtPaginate();
+        Book_Models().reader.session->AbortChapterPageTable();
         st.reader.page_image_abort.store(true);
         return;
     }
@@ -49,14 +49,14 @@ void ApplyReaderLayoutLive(bool reload_font) {
         if (!StartBookFontReload()) ScreenShowToast(Lang::Strings::TTF_APPLY_FAILED);
         return;
     }
-    const bool images_changed = st.reader.session->Style().inline_images != (BookReaderPrefsInlineImages() != 0);
-    BindSessionLayoutPrefs(*st.reader.session);
+    const bool images_changed = Book_Models().reader.session->Style().inline_images != (BookReaderPrefsInlineImages() != 0);
+    BindSessionLayoutPrefs(*Book_Models().reader.session);
     if (!images_changed && DeferComicTextSetting()) return;
     ApplyReaderPageGeometry(ReaderGeomMode::kImmersive);
-    st.reader.session->SetViewport(st.reader.viewport_w, st.reader.viewport_h);
+    Book_Models().reader.session->SetViewport(st.reader.viewport_w, st.reader.viewport_h);
 
-    reader::BookSession::LayoutAnchor anchor = st.reader.session->CaptureLayoutAnchor();
-    if (!st.reader.session->BeginLiveRelayout(&anchor)) {
+    reader::BookSession::LayoutAnchor anchor = Book_Models().reader.session->CaptureLayoutAnchor();
+    if (!Book_Models().reader.session->BeginLiveRelayout(&anchor)) {
         ESP_LOGW(TAG, "live relayout failed, fallback reopen");
         st.reader.settings_resume_after_open = (st.reader.read_chrome == BookUiState::ReadChrome::kSettings);
         ReopenReaderAfterPrefsChange();
@@ -84,8 +84,8 @@ bool IsLayoutHintBusy() {
     if (st.reader.chapter_pages_busy.load() || st.reader.layout_busy.load()) {
         return true;
     }
-    return st.reader.session && st.reader.session->IsOpen() && st.reader.session->LiveRelayoutPending() &&
-        st.reader.session->Error() == reader::BookReadError::kNone;
+    return Book_Models().reader.session && Book_Models().reader.session->IsOpen() && Book_Models().reader.session->LiveRelayoutPending() &&
+        Book_Models().reader.session->Error() == reader::BookReadError::kNone;
 }
 
 void StopLayoutHintTimer() {
@@ -166,7 +166,7 @@ void OnLayoutDebounceTimer(lv_timer_t* t) {
 
 void ScheduleLayoutApply(bool reload_font) {
     auto& st = Book_State();
-    if (st.reader.prefs_reopen_pending || st.reader.opening.load() || !st.reader.session || !st.reader.session->IsOpen()) {
+    if (st.reader.prefs_reopen_pending || st.reader.opening.load() || !Book_Models().reader.session || !Book_Models().reader.session->IsOpen()) {
         return;
     }
     // prefs/卡文案已由调用方写好；抬起且停顿后再排版（合并为最后一档）

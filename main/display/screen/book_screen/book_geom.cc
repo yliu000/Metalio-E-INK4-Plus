@@ -142,14 +142,10 @@ void ApplyOverlayListContentPads(lv_coord_t top_pad) {
 
 // 是否整页图模式（未 Open 时用 Peek，便于建屏设 viewport）
 bool ReaderPageImagesHint() {
-    auto& st = Book_State();
-    if (st.reader.session && st.reader.session->IsOpen()) {
-        return st.reader.session->IsPageImagesMode();
+    if (Book_Models().reader.session && Book_Models().reader.session->IsOpen()) {
+        return Book_Models().reader.session->IsPageImagesMode();
     }
-    if (st.shelf.selected < 0 || st.shelf.selected >= static_cast<int>(st.shelf.books.size())) {
-        return false;
-    }
-    const reader::BookInfo& info = st.shelf.books[static_cast<size_t>(st.shelf.selected)];
+    const auto& info = Book_Models().reader.current_book;
     return info.format == reader::BookFormat::kEbook &&
            reader::EbookDocument::PeekPageImages(info.path.c_str());
 }
@@ -208,22 +204,22 @@ void StopReadTimeCheckpointTimer() {
 void OnReadTimeCheckpoint(lv_timer_t* /*t*/) {
     auto& st = Book_State();
     // 打开中 / session 已关：跳过；不删 timer（AsyncOpenDone 会重建）
-    if (st.reader.opening.load() || !st.reader.session || !st.reader.session->IsOpen()) {
+    if (st.reader.opening.load() || !Book_Models().reader.session || !Book_Models().reader.session->IsOpen()) {
         return;
     }
-    const bool ok = st.reader.session->SaveProgress();
+    const bool ok = Book_Models().reader.session->SaveProgress();
     if (st.reader.read_chrome == BookUiState::ReadChrome::kSettings && st.settings.reader_tab == 4 &&
         !ScreenFrontlightIsVisible() && !TouchUiFingerIsDown() && !TouchUiHasPendingEdges()) {
         RequestSettingsSheetPaint();
     }
-    const uint32_t sec = st.reader.session->ReadingSeconds();
-    const uint32_t daily = st.reader.session->ReadingDailySeconds();
+    const uint32_t sec = Book_Models().reader.session->ReadingSeconds();
+    const uint32_t daily = Book_Models().reader.session->ReadingDailySeconds();
     const uint32_t min = sec / 60u;
     const uint32_t rem = sec % 60u;
     ESP_LOGD(TAG, "read-time checkpoint (%us): %s total=%u sec (%u min %u sec) daily=%u sec title=%s",
              static_cast<unsigned>(kReadTimeCheckpointMs / 1000u), ok ? "queued" : "FAIL",
              static_cast<unsigned>(sec), static_cast<unsigned>(min), static_cast<unsigned>(rem),
-             static_cast<unsigned>(daily), st.reader.session->Title().c_str());
+             static_cast<unsigned>(daily), Book_Models().reader.session->Title().c_str());
 }
 
 void StartReadTimeCheckpointTimer() {
@@ -238,19 +234,18 @@ void StartReadTimeCheckpointTimer() {
 
 // 正文可读后开始累计；须在 LVGL 任务调用
 void BeginReadingTimeTracking() {
-    auto& st = Book_State();
-    if (!st.reader.session || !st.reader.session->IsOpen()) {
+    if (!Book_Models().reader.session || !Book_Models().reader.session->IsOpen()) {
         return;
     }
-    const uint32_t sec = st.reader.session->ReadingSeconds();
-    const uint32_t daily = st.reader.session->ReadingDailySeconds();
+    const uint32_t sec = Book_Models().reader.session->ReadingSeconds();
+    const uint32_t daily = Book_Models().reader.session->ReadingDailySeconds();
     const uint32_t min = sec / 60u;
     const uint32_t rem = sec % 60u;
     ESP_LOGI(TAG, "read-time open: total=%u sec (%u min %u sec) daily=%u sec title=%s path=%s",
              static_cast<unsigned>(sec), static_cast<unsigned>(min), static_cast<unsigned>(rem),
-             static_cast<unsigned>(daily), st.reader.session->Title().c_str(),
-             st.reader.session->Info().path.c_str());
-    st.reader.session->StartReadingClock();
+             static_cast<unsigned>(daily), Book_Models().reader.session->Title().c_str(),
+             Book_Models().reader.session->Info().path.c_str());
+    Book_Models().reader.session->StartReadingClock();
     StartReadTimeCheckpointTimer();
 }
 
@@ -259,8 +254,8 @@ void EndReadingTimeTracking() {
     StopReadTimeCheckpointTimer();
     auto& st = Book_State();
     st.reader.reading_paused_by_standby = false;
-    if (!st.reader.opening.load() && st.reader.session && st.reader.session->IsOpen()) {
-        st.reader.session->StopReadingClock();
+    if (!st.reader.opening.load() && Book_Models().reader.session && Book_Models().reader.session->IsOpen()) {
+        Book_Models().reader.session->StopReadingClock();
     }
 }
 
@@ -268,11 +263,11 @@ void EndReadingTimeTracking() {
 void PauseReadingTimeForStandby() {
     StopReaderAutoTurn();
     auto& st = Book_State();
-    if (!st.reader.session || !st.reader.session->IsReadingClockActive()) {
+    if (!Book_Models().reader.session || !Book_Models().reader.session->IsReadingClockActive()) {
         return;
     }
     EndReadingTimeTracking();
-    st.reader.session->SaveProgress();
+    Book_Models().reader.session->SaveProgress();
     st.reader.reading_paused_by_standby = true;
     ESP_LOGI(TAG, "read-time paused for standby");
 }

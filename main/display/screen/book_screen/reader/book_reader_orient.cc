@@ -130,7 +130,7 @@ static void OnAutoOrientTick(lv_timer_t*) {
     if (!st.reader.read_scr || lv_screen_active() != st.reader.read_scr ||
         st.reader.standby_paused || StandbyScreen::IsActive() ||
         st.reader.opening.load() || st.reader.prefs_reopen_pending ||
-        !st.reader.session || !st.reader.session->IsOpen()) {
+        !Book_Models().reader.session || !Book_Models().reader.session->IsOpen()) {
         MetalioAccel_SetReadingTracking(false);
         s_candidate = kUnknownOrient;
         s_shake_sample_valid = false;

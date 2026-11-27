@@ -50,7 +50,7 @@ namespace reader {
 class BookSession {
 public:
     BookSession() = default;
-    ~BookSession();
+    virtual ~BookSession();
 
     BookSession(const BookSession&) = delete;
     BookSession& operator=(const BookSession&) = delete;
@@ -96,6 +96,8 @@ public:
         progress_fn_ = fn;
         progress_user_ = user;
     }
+    /** @brief 供内容源在打开前的下载/准备阶段复用同一进度 UI。 */
+    void ReportPreparationProgress(int percent) { ReportOpenProgress(percent); }
 
     bool Open(const BookInfo& info);
     #ifndef EBOOK_EMULATOR

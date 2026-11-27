@@ -1,3 +1,4 @@
+#include "book_screen/shelf/book_shelf_ops.h"
 #include "assets/lang_reader.h"
 #pragma GCC optimize("O1")
 
@@ -67,7 +68,7 @@ void RenderReadingHome() {
         lv_obj_add_flag(st.shelf.list_footer, LV_OBJ_FLAG_HIDDEN);
     }
 
-    const HomeStats stats = CollectHomeStats(st.shelf.books);
+    const HomeStats stats = CollectHomeStats(Book_Models().shelf.books);
     const lv_coord_t content_w = Book_ContentWidth();
 
     const lv_font_t* item_f = Book_ItemFont();
@@ -400,10 +401,20 @@ void RenderReadingHome() {
 
         for (int k = 0; k < 2; ++k) {
             const int idx = stats.has_recent ? stats.recent_indices[k] : -1;
-            if (idx >= 0 && idx < static_cast<int>(st.shelf.books.size())) {
-                CreateBookCoverCell(recent_row, st.shelf.books[static_cast<size_t>(idx)], idx,
-                                    recent_cell_w, recent_cover_h, st.shelf.recent_covers, false,
-                                    kRecentTitleGap, true);
+            if (idx >= 0 && idx < static_cast<int>(Book_Models().shelf.books.size())) {
+                BookCoverCellOptions cover_options;
+                cover_options.show_title = true;
+                cover_options.title_gap = kRecentTitleGap;
+                cover_options.click_handler = OnBookRowClicked;
+                cover_options.show_progress = BookReaderPrefsShowShelfProgress() != 0;
+                cover_options.progress_x10 = Book_CachedProgressX10OrZero(
+                    Book_Models().shelf.books[static_cast<size_t>(idx)].path.c_str());
+                cover_options.request_cover = [](const reader::BookInfo& info, int max_w, int max_h,
+                                                 lv_obj_t* host, reader::RasterImage* slot, void*) {
+                    EnqueueListCoverFill(info, max_w, max_h, host, slot);
+                };
+                CreateBookCoverCell(recent_row, Book_Models().shelf.books[static_cast<size_t>(idx)], idx,
+                                    recent_cell_w, recent_cover_h, st.shelf.recent_covers, cover_options);
             } else {
                 make_empty_recent_slot(recent_row);
             }

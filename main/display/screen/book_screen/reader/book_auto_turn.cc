@@ -25,13 +25,12 @@ bool AutoTurnReadingVisible() {
         lv_screen_active() == st.reader.read_scr && !StandbyScreen::IsActive() &&
         st.reader.read_chrome == BookUiState::ReadChrome::kReading &&
         !visible(st.settings.settings_sheet) && !ScreenFrontlightIsVisible() &&
-        st.reader.session && st.reader.session->IsOpen() && !st.reader.opening.load() &&
+        Book_Models().reader.session && Book_Models().reader.session->IsOpen() && !st.reader.opening.load() &&
         !st.reader.standby_paused && !st.reader.deferred_cleanup &&
         !st.reader.prefs_reopen_pending && !st.reader.layout_again;
 }
 
 void OnReaderAutoTurnTick(lv_timer_t*) {
-    auto& st = Book_State();
     if (!s_auto_turn_enabled) return;
     // 菜单、触摸和前台翻页完成后重新计时，后台编排不推迟当前可读页。
     if (!AutoTurnReadingVisible() || TouchUiFingerIsDown() ||
@@ -41,7 +40,7 @@ void OnReaderAutoTurnTick(lv_timer_t*) {
         ResetReaderAutoTurnDeadline();
         return;
     }
-    if (!st.reader.session->HasNextPage()) {
+    if (!Book_Models().reader.session->HasNextPage()) {
         StopReaderAutoTurn();
         return;
     }

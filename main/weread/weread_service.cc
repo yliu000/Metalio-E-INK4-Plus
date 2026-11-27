@@ -174,7 +174,8 @@ bool WeReadService::UpdateCookies(const std::string& set_cookie) {
  * @return Transport and response reading succeeded.
  */
 bool WeReadService::Request(const char* method, const std::string& path, const std::string& body,
-                            std::string& response, int& status, bool allow_unauthenticated) {
+                            std::string& response, int& status, bool allow_unauthenticated,
+                            const char* referer, const char* epub_path) {
     const int64_t started_us = esp_timer_get_time();
     response.clear();
     status = 0;
@@ -198,7 +199,7 @@ bool WeReadService::Request(const char* method, const std::string& path, const s
     http->SetRequestDeadline(started_us + static_cast<int64_t>(kRequestTimeoutMs) * 1000);
     api::ApplyCommonHeaders(http.get());
     http->SetHeader("User-Agent", kAgent);
-    http->SetHeader("Referer", kReferer);
+    http->SetHeader("Referer", referer ? referer : kReferer);
     http->SetHeader("Origin", kHost);
     http->SetHeader("Accept", "application/json, text/plain, */*");
     if (session_.Valid()) {
@@ -218,10 +219,11 @@ bool WeReadService::Request(const char* method, const std::string& path, const s
         return false;
     }
     status = http->GetStatusCode();
+    const auto previous_session = session_;
     UpdateCookies(http->GetResponseHeader("Set-Cookie"));
     const std::string content_type = http->GetResponseHeader("Content-Type");
     const size_t body_length = http->GetBodyLength();
-    if (body_length > kMaxJsonBytes) {
+    if (!epub_path && body_length > kMaxJsonBytes) {
         http->Close();
         last_error_ = Error::kProtocol;
         ESP_LOGW(TAG, "HTTP response too large method=%s status=%d bytes=%u", method, status,
@@ -230,6 +232,8 @@ bool WeReadService::Request(const char* method, const std::string& path, const s
     }
     response.reserve(std::min<size_t>(http->GetBodyLength(), kMaxJsonBytes));
     char chunk[1024];
+    std::unique_ptr<FILE, decltype(&fclose)> epub(nullptr, fclose);
+    size_t received = 0;
     while (response.size() < kMaxJsonBytes) {
         const int got = http->Read(chunk, std::min(sizeof(chunk), kMaxJsonBytes - response.size()));
         if (got < 0) {
@@ -239,22 +243,45 @@ bool WeReadService::Request(const char* method, const std::string& path, const s
             return false;
         }
         if (got == 0) break;
-        response.append(chunk, static_cast<size_t>(got));
+        received += got;
+        if (!epub) response.append(chunk, got);
+        if (epub_path && !epub && status == 200 && response.compare(0, 4, "PK\003\004") == 0) {
+            epub.reset(fopen(epub_path, "wb"));
+            if (!epub || fwrite(response.data(), 1, response.size(), epub.get()) != response.size()) {
+                last_error_ = Error::kStorage;
+                return false;
+            }
+            response.clear();
+        } else if (epub && fwrite(chunk, 1, got, epub.get()) != static_cast<size_t>(got)) {
+            last_error_ = Error::kStorage;
+            return false;
+        }
     }
     http->Close();
+    if (epub && fclose(epub.release()) != 0) {
+        last_error_ = Error::kStorage;
+        return false;
+    }
+    if (body_length && received != body_length && epub_path) {
+        last_error_ = Error::kNetwork;
+        return false;
+    }
     if (response.size() >= kMaxJsonBytes) {
         last_error_ = Error::kProtocol;
         ESP_LOGW(TAG, "HTTP response reached size limit method=%s status=%d", method, status);
         return false;
     }
-    if (session_.Valid() && !store_.SaveSession(session_)) {
+    // A long book can require hundreds of requests. Persist credentials only when they change.
+    const bool changed = session_.vid != previous_session.vid || session_.skey != previous_session.skey ||
+                         session_.rt != previous_session.rt;
+    if (changed && session_.Valid() && !store_.SaveSession(session_)) {
         last_error_ = Error::kStorage;
         ESP_LOGW(TAG, "failed to persist updated session after HTTP request");
         return false;
     }
     last_error_ = Error::kNone;
     ESP_LOGI(TAG, "HTTP request complete method=%s status=%d bytes=%u content_type=%s elapsed_ms=%lld", method, status,
-             static_cast<unsigned>(response.size()),
+             static_cast<unsigned>(received),
              content_type.empty() ? "(missing)" : content_type.c_str(),
              static_cast<long long>((esp_timer_get_time() - started_us) / 1000));
     return true;

@@ -53,6 +53,11 @@ BookUiState& Book_State() {
     return s;
 }
 
+BookModelState& Book_Models() {
+    static BookModelState models;
+    return models;
+}
+
 static std::atomic<unsigned> s_recent_generation{0};
 struct RecentProgressWork {
     unsigned generation = 0; // 阅读首页代次
@@ -89,6 +94,7 @@ static lv_obj_t* CreateBookHome(bool continue_latest, const std::string& resume_
     ++s_recent_generation;
     auto& st = Book_State();
     CancelShelfDirectory();
+    Book_Models().shelf.model = nullptr;
     ReleaseReaderSessionForLeave();
     st.shelf.shelf_multi = false;
     st.shelf.shelf_selected.clear();
@@ -109,11 +115,11 @@ static lv_obj_t* CreateBookHome(bool continue_latest, const std::string& resume_
             info.path = latest;
             info.title = reader::TitleFromPath(latest.c_str());
             info.format = reader::DetectFormatByPath(latest.c_str());
-            st.shelf.books = {info};
-            for (size_t i = 0; i < st.shelf.books.size(); ++i) {
-                if (st.shelf.books[i].path == latest) {
+            Book_Models().shelf.books = {info};
+            for (size_t i = 0; i < Book_Models().shelf.books.size(); ++i) {
+                if (Book_Models().shelf.books[i].path == latest) {
                     st.shelf.selected = static_cast<int>(i);
-                    return CreateReaderScreen(st.shelf.books[i]);
+                    return CreateReaderScreen(Book_Models().shelf.books[i]);
                 }
             }
         }
@@ -185,7 +191,7 @@ static lv_obj_t* CreateBookHome(bool continue_latest, const std::string& resume_
         return scr;
     }
 
-    st.shelf.books.clear();
+    Book_Models().shelf.books.clear();
     // 首页只恢复固定数量的最近阅读，不枚举书库。
     std::vector<std::string> recent;
     reader::book_home_snapshot::LoadRecentAbsPaths(recent);
@@ -194,16 +200,16 @@ static lv_obj_t* CreateBookHome(bool continue_latest, const std::string& resume_
         info.path = path;
         info.title = reader::TitleFromPath(path.c_str());
         info.format = reader::DetectFormatByPath(path.c_str());
-        st.shelf.books.push_back(std::move(info));
-        if (st.shelf.books.size() >= reader::book_home_snapshot::kRecentDisplayMax) break;
+        Book_Models().shelf.books.push_back(std::move(info));
+        if (Book_Models().shelf.books.size() >= reader::book_home_snapshot::kRecentDisplayMax) break;
     }
     RenderReadingHome();
-    if (!st.shelf.books.empty()) {
+    if (!Book_Models().shelf.books.empty()) {
         auto* work = new(std::nothrow) RecentProgressWork;
         if (work) {
             work->screen = scr;
             work->generation = s_recent_generation.load();
-            for (const auto& info : st.shelf.books) work->paths.push_back(info.path);
+            for (const auto& info : Book_Models().shelf.books) work->paths.push_back(info.path);
             if (xTaskCreatePinnedToCore(LoadRecentProgress, "recent_progress", 6144, work,
                     tskIDLE_PRIORITY + 1, nullptr, 0) != pdPASS) {
                 delete work;
@@ -275,11 +281,11 @@ bool BookScreen::PreparePowerOff() {
     std::string path;
     sd_access::Permit permit;
     if (st.reader.read_scr && st.reader.read_scr == lv_screen_active() &&
-        !st.reader.deferred_cleanup && st.reader.session && st.reader.session->IsOpen()) {
+        !st.reader.deferred_cleanup && Book_Models().reader.session && Book_Models().reader.session->IsOpen()) {
         EndReadingTimeTracking();
-        if (!st.reader.session->SaveProgress())
+        if (!Book_Models().reader.session->SaveProgress())
             ESP_LOGE("BookBoot", "shutdown progress enqueue failed; retaining last saved position");
-        path = st.reader.session->Info().path;
+        path = Book_Models().reader.session->Info().path;
     }
     // Storage 串行队列先完成此前提交的 .pos 写入，再持久化具体书籍的恢复记录。
     saved.store(1, std::memory_order_release);

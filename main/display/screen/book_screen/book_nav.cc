@@ -109,12 +109,12 @@ int ReaderNavigationDirection(const reader::BookSession::LayoutAnchor& from,
 
 bool RequestReaderNavigation(Kind kind, int value) {
     auto& st = Book_State();
-    if (!st.reader.session || !st.reader.session->IsOpen() || st.reader.opening.load() ||
+    if (!Book_Models().reader.session || !Book_Models().reader.session->IsOpen() || st.reader.opening.load() ||
         st.reader.deferred_cleanup || st.reader.standby_paused) return false;
     if (BookFontReloadBusy()) return false;
     if (kind == Kind::kRefresh && (pending || ready ||
         (page_work_busy && !prefetching && page_work_generation == generation))) return true;
-    if (kind != Kind::kRefresh && !pending && st.reader.session->HasCurrentPagePreview())
+    if (kind != Kind::kRefresh && !pending && Book_Models().reader.session->HasCurrentPagePreview())
         ScreenShowToast(Lang::Strings::BOOK_LAYOUT_BUSY);
     const bool relative = kind == Kind::kDelta || kind == Kind::kChapterDelta;
     if (kind == Kind::kDelta && pending && pending_kind != kind) {
@@ -129,9 +129,9 @@ bool RequestReaderNavigation(Kind kind, int value) {
     pending = true;
     requested_us = esp_timer_get_time();
     if (kind != Kind::kRefresh || idle_after_us == 0 || st.reader.layout_busy.load() || st.reader.chapter_pages_busy.load()) idle_after_us = requested_us + 1500000;
-    if (st.reader.layout_busy.load()) st.reader.session->PauseTxtPaginate();
+    if (st.reader.layout_busy.load()) Book_Models().reader.session->PauseTxtPaginate();
     if (st.reader.chapter_pages_busy.load() ||
-        (page_work_busy && !relative && kind != Kind::kRefresh)) st.reader.session->AbortChapterPageTable();
+        (page_work_busy && !relative && kind != Kind::kRefresh)) Book_Models().reader.session->AbortChapterPageTable();
     if (prefetching && (pending_kind != Kind::kDelta || pending_value != prefetch_value)) {
         discard_prefetch = true;
         CancelReaderPagePreparation();
@@ -155,7 +155,7 @@ void CancelReaderPageWork() {
     CancelReaderPagePreparation();
     InvalidateReaderPagePrefetch();
     idle_after_us = 0;
-    if (Book_State().reader.session) Book_State().reader.session->ResumeTxtPaginate();
+    if (Book_Models().reader.session) Book_Models().reader.session->ResumeTxtPaginate();
 }
 
 void InvalidateReaderPagePrefetch() {
@@ -178,22 +178,22 @@ std::unique_ptr<ReaderPageResult> TakeReaderPageResult() { return std::move(read
 void PollReaderPageWork() {
     PollReaderLayoutWork();
     auto& st = Book_State();
-    const bool apply_font = st.reader.content && st.reader.session && !st.reader.standby_paused &&
+    const bool apply_font = st.reader.content && Book_Models().reader.session && !st.reader.standby_paused &&
         !st.reader.deferred_cleanup && !st.reader.layout_again;
     const auto font_result = PollBookFontReload(apply_font);
     if (font_result == BookFontReloadResult::kApplied) ApplyReaderLayoutLive(false);
     else if (font_result == BookFontReloadResult::kFailed) ScreenShowToast(Lang::Strings::TTF_APPLY_FAILED);
-    if (st.reader.session && !ReaderPageWorkPending() && !ready &&
+    if (Book_Models().reader.session && !ReaderPageWorkPending() && !ready &&
         esp_timer_get_time() >= idle_after_us)
-        st.reader.session->ResumeTxtPaginate();
-    if (st.reader.session && st.reader.session->IsOpen() && !st.reader.opening.load() &&
+        Book_Models().reader.session->ResumeTxtPaginate();
+    if (Book_Models().reader.session && Book_Models().reader.session->IsOpen() && !st.reader.opening.load() &&
         !st.reader.deferred_cleanup && !st.reader.standby_paused &&
         !st.reader.layout_again && !st.reader.prefs_reopen_pending) {
         static int64_t progress_after_us = 0;
         const auto now = esp_timer_get_time();
         if (now >= progress_after_us) {
             progress_after_us = now + 100000;
-            if (st.reader.session->PollLayoutProgress()) {
+            if (Book_Models().reader.session->PollLayoutProgress()) {
                 if (st.reader.read_chrome == BookUiState::ReadChrome::kToc) RequestRenderTocList();
                 else if (st.reader.read_chrome == BookUiState::ReadChrome::kSettings &&
                     (st.settings.reader_tab == 0 || st.settings.reader_tab == 4)) RequestSettingsSheetPaint();
@@ -204,13 +204,13 @@ void PollReaderPageWork() {
     if (!output) output = TakeCompletedReaderPageWork();
     if (output && output->prefetch) {
         page_work_busy = prefetching = false;
-        if (!pending && st.reader.session && st.reader.layout_busy.load())
-            st.reader.session->ResumeTxtPaginate();
+        if (!pending && Book_Models().reader.session && st.reader.layout_busy.load())
+            Book_Models().reader.session->ResumeTxtPaginate();
         if (discard_prefetch) prefetch_attempted &= ~(1u << (prefetch_value - 1));
         if (!discard_prefetch && output->token == generation && output->ok && !output->raster.empty() &&
-            st.reader.session && !st.reader.deferred_cleanup && !st.reader.standby_paused) {
+            Book_Models().reader.session && !st.reader.deferred_cleanup && !st.reader.standby_paused) {
             const auto target = output->cursor->CaptureLayoutAnchor();
-            bool duplicate = SameReaderPosition(target, st.reader.session->CaptureLayoutAnchor());
+            bool duplicate = SameReaderPosition(target, Book_Models().reader.session->CaptureLayoutAnchor());
             for (const auto& page : prefetched)
                 if (page && SameReaderPosition(target, page->cursor->CaptureLayoutAnchor())) duplicate = true;
             if (!duplicate && output->value >= 1 && output->value <= 2)
@@ -224,13 +224,13 @@ void PollReaderPageWork() {
         auto* result = ready.get();
         retired = std::move(result->cursor);
         const bool applicable = result->token == generation && !st.reader.deferred_cleanup &&
-            !st.reader.standby_paused && st.reader.content && st.reader.session;
-        const auto old_position = applicable ? st.reader.session->CaptureLayoutAnchor() :
+            !st.reader.standby_paused && st.reader.content && Book_Models().reader.session;
+        const auto old_position = applicable ? Book_Models().reader.session->CaptureLayoutAnchor() :
             reader::BookSession::LayoutAnchor{};
         if (!applicable) {
             ready.reset();
-        } else if (result->ok && st.reader.session->CommitNavigation(*retired)) {
-            const auto position = st.reader.session->CaptureLayoutAnchor();
+        } else if (result->ok && Book_Models().reader.session->CommitNavigation(*retired)) {
+            const auto position = Book_Models().reader.session->CaptureLayoutAnchor();
             const int moved = ReaderNavigationDirection(old_position, position);
             if (moved) {
                 ReaderAutoTurnPageMoved();
@@ -243,7 +243,7 @@ void PollReaderPageWork() {
                 if (prefetched[0]) prefetched[0]->value = 1;
                 prefetch_attempted >>= 1;
             } else if (result->kind != Kind::kRefresh) InvalidateReaderPagePrefetch();
-            st.reader.session->SaveProgress();
+            Book_Models().reader.session->SaveProgress();
             if (st.reader.read_chrome == BookUiState::ReadChrome::kSettings) RequestSettingsSheetPaint();
             if (pending) ready.reset();
             else {
@@ -252,7 +252,7 @@ void PollReaderPageWork() {
                 RequestRenderReaderPage();
             }
         } else {
-            if (st.reader.session->NeedsCurrentPagePreview()) st.reader.session->ClearLivePreview();
+            if (Book_Models().reader.session->NeedsCurrentPagePreview()) Book_Models().reader.session->ClearLivePreview();
             if (retired->Error() != reader::BookReadError::kCancelled) {
                 static int64_t last_log = 0;
                 static unsigned suppressed = 0;
@@ -297,23 +297,23 @@ void PollReaderPageWork() {
         st.reader.layout_again = st.reader.layout_reload_font = false;
         ApplyReaderLayoutLive(reload);
     }
-    if (!ReaderPageWorkPending() && !ready && st.reader.content && st.reader.session &&
-        st.reader.session->IsOpen() && !st.reader.standby_paused && !st.reader.deferred_cleanup &&
+    if (!ReaderPageWorkPending() && !ready && st.reader.content && Book_Models().reader.session &&
+        Book_Models().reader.session->IsOpen() && !st.reader.standby_paused && !st.reader.deferred_cleanup &&
         !st.reader.layout_again && !st.reader.prefs_reopen_pending && !st.reader.layout_debounce_timer &&
         !st.reader.opening.load() && !st.reader.chapter_pages_busy.load() && !st.reader.page_image_busy.load() &&
         !page_work_busy && !BookFontReloadBusy() &&
-        (!st.reader.layout_busy.load() || st.reader.session->Info().format == reader::BookFormat::kTxt) &&
-        (!st.reader.session->LiveRelayoutPending() || st.reader.session->Info().format == reader::BookFormat::kTxt) &&
-        !st.reader.session->IsPageImagesMode() && st.reader.session->HasNextPage() &&
+        (!st.reader.layout_busy.load() || Book_Models().reader.session->Info().format == reader::BookFormat::kTxt) &&
+        (!Book_Models().reader.session->LiveRelayoutPending() || Book_Models().reader.session->Info().format == reader::BookFormat::kTxt) &&
+        !Book_Models().reader.session->IsPageImagesMode() && Book_Models().reader.session->HasNextPage() &&
         s_reader_paint.seq.load() == s_reader_paint.done.load() && CanPrefetchReaderPage()) {
         for (int distance = 1; distance <= 2; ++distance) {
             if (prefetched[distance - 1] || (prefetch_attempted & (1u << (distance - 1)))) continue;
-            if (st.reader.layout_busy.load() && !st.reader.session->PauseTxtPaginate()) break;
+            if (st.reader.layout_busy.load() && !Book_Models().reader.session->PauseTxtPaginate()) break;
             prefetch_attempted |= 1u << (distance - 1);
             auto page = std::unique_ptr<ReaderPageResult>(new(std::nothrow) ReaderPageResult);
             if (!page) break;
             int value = distance;
-            page->cursor = st.reader.session->CreateNavigationCursor(Kind::kDelta, value);
+            page->cursor = Book_Models().reader.session->CreateNavigationCursor(Kind::kDelta, value);
             if (!page->cursor) break;
             page->kind = Kind::kDelta;
             page->value = distance;
@@ -329,24 +329,24 @@ void PollReaderPageWork() {
             break;
         }
     }
-    if (!page_work_busy && !ready && st.reader.content && st.reader.session &&
-        (!pending || st.reader.session->HasCurrentPagePreview()) &&
-        st.reader.session->IsOpen() && !st.reader.standby_paused && !st.reader.prefs_reopen_pending && !ReaderWorkersBusy() &&
+    if (!page_work_busy && !ready && st.reader.content && Book_Models().reader.session &&
+        (!pending || Book_Models().reader.session->HasCurrentPagePreview()) &&
+        Book_Models().reader.session->IsOpen() && !st.reader.standby_paused && !st.reader.prefs_reopen_pending && !ReaderWorkersBusy() &&
         s_reader_paint.seq.load() == s_reader_paint.done.load() &&
-        (esp_timer_get_time() >= idle_after_us || st.reader.session->HasCurrentPagePreview())) {
-        if (st.reader.session->LiveRelayoutPending()) {
-            st.reader.layout_anchor = st.reader.session->CaptureLayoutAnchor();
+        (esp_timer_get_time() >= idle_after_us || Book_Models().reader.session->HasCurrentPagePreview())) {
+        if (Book_Models().reader.session->LiveRelayoutPending()) {
+            st.reader.layout_anchor = Book_Models().reader.session->CaptureLayoutAnchor();
             StartLayoutWorker();
         } else StartChapterPageWorker();
         idle_after_us = INT64_MAX;
     }
-    if (!pending || !st.reader.session || !st.reader.content || st.reader.standby_paused || st.reader.deferred_cleanup) return;
+    if (!pending || !Book_Models().reader.session || !st.reader.content || st.reader.standby_paused || st.reader.deferred_cleanup) return;
     // 章节预览只有当前页；保留导航请求，待新页表发布后再定位。
-    if (st.reader.session->HasCurrentPagePreview()) return;
+    if (Book_Models().reader.session->HasCurrentPagePreview()) return;
     if (st.reader.opening.load() || st.reader.chapter_pages_busy.load() ||
         st.reader.page_image_busy.load() || page_work_busy || BookFontReloadBusy() ||
         st.reader.layout_again || st.reader.prefs_reopen_pending) return;
-    if (st.reader.layout_busy.load() && !st.reader.session->PauseTxtPaginate()) return;
+    if (st.reader.layout_busy.load() && !Book_Models().reader.session->PauseTxtPaginate()) return;
     const int followup_delta = after_absolute_delta;
     after_absolute_delta = 0;
     std::unique_ptr<ReaderPageResult> result;
@@ -360,7 +360,7 @@ void PollReaderPageWork() {
     }
     if (!result) { ESP_LOGE(kTag, "page result allocation failed"); pending = false; return; }
     int value = pending_value;
-    if (!cached) result->cursor = st.reader.session->CreateNavigationCursor(pending_kind, value);
+    if (!cached) result->cursor = Book_Models().reader.session->CreateNavigationCursor(pending_kind, value);
     if (!result->cursor) { pending = false; ESP_LOGE(kTag, "navigation snapshot failed"); return; }
     result->kind = pending_kind; result->value = value;
     result->prefetch = false;
@@ -425,9 +425,8 @@ void AttachReadBodyInput(lv_obj_t* obj) {
 
 bool QueueReaderPageTurn(int dir) {
     if (dir != 0) ReaderAutoTurnManualInput();
-    auto& st = Book_State();
-    if (dir == 0 || !st.reader.session || !st.reader.session->IsOpen()) return false;
-    if (!ReaderPageWorkPending() && (dir > 0 ? !st.reader.session->HasNextPage() : !st.reader.session->HasPrevPage())) return false;
+    if (dir == 0 || !Book_Models().reader.session || !Book_Models().reader.session->IsOpen()) return false;
+    if (!ReaderPageWorkPending() && (dir > 0 ? !Book_Models().reader.session->HasNextPage() : !Book_Models().reader.session->HasPrevPage())) return false;
     return RequestReaderNavigation(reader::BookSession::NavigationKind::kDelta, dir);
 }
 
@@ -470,13 +469,12 @@ bool ScheduleReaderSessionCleanup(reader::BookSession* session) {
 }
 
 bool RetireReaderSession() {
-    auto& st = Book_State();
     EndReadingTimeTracking();
-    if (!st.reader.session) return true;
-    if (!st.reader.session->PrepareClose()) return false;
-    auto* session = st.reader.session.get();
+    if (!Book_Models().reader.session) return true;
+    if (!Book_Models().reader.session->PrepareClose()) return false;
+    auto* session = Book_Models().reader.session.get();
     if (!ScheduleReaderSessionCleanup(session)) return false;
-    st.reader.session.release();
+    Book_Models().reader.session.release();
     return true;
 }
 
@@ -558,9 +556,9 @@ void ReleaseReaderSessionForLeave() {
     st.reader.layout_anchor = {};
     st.reader.chapter_pages_token.fetch_add(1);
     CancelPageImageLoad();
-    if (st.reader.session) {
-        st.reader.session->AbortChapterPageTable();
-        st.reader.session->AbortTxtPaginate();
+    if (Book_Models().reader.session) {
+        Book_Models().reader.session->AbortChapterPageTable();
+        Book_Models().reader.session->AbortTxtPaginate();
     }
     CancelLayoutDebounce();
     StopLayoutHintTimer();
@@ -589,22 +587,20 @@ lv_obj_t* ResumeReaderScreen() {
     }
     if (st.reader.deferred_cleanup) {
         FinishDeferredCleanup();
-    } else if (st.reader.session) {
+    } else if (Book_Models().reader.session) {
         if (!RetireReaderSession()) return BookScreen::Create();
         ReleaseBookFont();
     }
-    if (st.shelf.selected < 0 || st.shelf.selected >= static_cast<int>(st.shelf.books.size())) {
-        return BookScreen::Create();
-    }
-    return CreateReaderScreen(st.shelf.books[static_cast<size_t>(st.shelf.selected)]);
+    if (Book_Models().reader.current_book.path.empty()) return BookScreen::Create();
+    return CreateReaderScreen(Book_Models().reader.current_book);
 }
 
 lv_obj_t* ResumeDetailScreen() {
     auto& st = Book_State();
-    if (st.shelf.selected < 0 || st.shelf.selected >= static_cast<int>(st.shelf.books.size())) {
+    if (st.shelf.selected < 0 || st.shelf.selected >= static_cast<int>(Book_Models().shelf.books.size())) {
         return BookScreen::Create();
     }
-    return CreateReaderScreen(st.shelf.books[static_cast<size_t>(st.shelf.selected)]);
+    return CreateReaderScreen(Book_Models().shelf.books[static_cast<size_t>(st.shelf.selected)]);
 }
 
 static lv_obj_t* ResumeReadingSettings() {
@@ -731,7 +727,7 @@ void AsyncHideReadChrome(void* /*user_data*/) {
 void ToggleReadSettingsSheetAsync(void* /*user_data*/) {
     if (CloseBookmarkMessage()) return;
     auto& st = Book_State();
-    if (st.reader.read_scr == nullptr || st.reader.opening.load() || !st.reader.session || !st.reader.session->IsOpen()) {
+    if (st.reader.read_scr == nullptr || st.reader.opening.load() || !Book_Models().reader.session || !Book_Models().reader.session->IsOpen()) {
         return;
     }
     if (st.reader.read_chrome == BookUiState::ReadChrome::kSettings) {
@@ -783,6 +779,10 @@ void CancelDetailCoverLoad() {
 // 作废列表/目录封面补全；须在清槽/离页前调用。
 void CancelListCoverFill() {
     auto& st = Book_State();
+    if (st.shelf.list_cover_cancel) {
+        st.shelf.list_cover_cancel->store(true, std::memory_order_release);
+        st.shelf.list_cover_cancel.reset();
+    }
     st.shelf.list_cover_token.fetch_add(1);
     st.shelf.list_cover_pending.clear();
 }

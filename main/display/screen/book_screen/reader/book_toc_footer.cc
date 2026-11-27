@@ -103,12 +103,12 @@ void UpdateReadFooter() {
     char buf[128];
     const lv_font_t* footer_font = Book_ItemFont();
     const lv_coord_t footer_w = LV_HOR_RES - 16;
-    if (!st.reader.session || !st.reader.session->IsOpen()) {
+    if (!Book_Models().reader.session || !Book_Models().reader.session->IsOpen()) {
         return;
     }
-    const int pct_x10 = st.reader.session->ReadingProgressX10();
+    const int pct_x10 = Book_Models().reader.session->ReadingProgressX10();
     if (st.reader.read_chrome == BookUiState::ReadChrome::kToc) {
-        const int n = st.reader.session->TocCount();
+        const int n = Book_Models().reader.session->TocCount();
         const int pages = std::max(1, (n + st.reader.toc_page_size - 1) / st.reader.toc_page_size);
         std::snprintf(buf, sizeof(buf), Lang::Strings::BOOK_TOC_PAGE_FMT, st.reader.toc_list_page + 1, pages);
         lv_label_set_text(st.reader.page_label, buf);
@@ -133,10 +133,10 @@ void UpdateReadFooter() {
 
     char prog[40] = "";
     if ((mask & kBookReaderFooterProgress) != 0) {
-        const int cur = st.reader.session->BookCurrentPage() + 1;
-        const int total = std::max(1, st.reader.session->BookPageCount());
+        const int cur = Book_Models().reader.session->BookCurrentPage() + 1;
+        const int total = std::max(1, Book_Models().reader.session->BookPageCount());
         std::snprintf(prog, sizeof(prog), "%d.%d%%  %d/%s%d", pct_x10 / 10, pct_x10 % 10, cur,
-            st.reader.session->PageCountsEstimated() ? "~" : "", total);
+            Book_Models().reader.session->PageCountsEstimated() ? "~" : "", total);
     }
 
     char batt[12] = "";
@@ -169,7 +169,7 @@ void UpdateReadFooter() {
     AppendFooterPart(suffix, sizeof(suffix), hint);
 
     if ((mask & kBookReaderFooterTitle) != 0) {
-        std::string title = st.reader.session->CurrentTocTitle();
+        std::string title = Book_Models().reader.session->CurrentTocTitle();
         if (title.empty()) {
             title = Lang::Strings::BOOK_BODY;
         }
@@ -192,7 +192,7 @@ void UpdateReadFooter() {
 void RenderTocList() {
     auto& st = Book_State();
     if (st.reader.standby_paused) return;
-    if (st.reader.content == nullptr || !st.reader.session || !st.reader.session->IsOpen()) {
+    if (st.reader.content == nullptr || !Book_Models().reader.session || !Book_Models().reader.session->IsOpen()) {
         return;
     }
     CancelListCoverFill();
@@ -230,9 +230,9 @@ void RenderTocList() {
     DetachReadBodyInput(st.reader.content);
     lv_obj_clear_flag(st.reader.content, LV_OBJ_FLAG_CLICKABLE);
 
-    const reader::BookInfo& info = st.reader.session->Info();
+    const reader::BookInfo& info = Book_Models().reader.session->Info();
     const bool toc_has_page = (info.format == reader::BookFormat::kTxt);
-    const int toc_n = st.reader.session->TocCount();
+    const int toc_n = Book_Models().reader.session->TocCount();
 
     // 书头：封面 + 书名/作者（白底黑字，顶栏仍用现有状态栏）
     lv_obj_t* head = lv_obj_create(st.reader.content);
@@ -306,7 +306,7 @@ void RenderTocList() {
         lv_obj_set_height(meta, kTocCoverH); // 与封面同高，便于作者贴底
         lv_obj_set_style_layout(meta, LV_LAYOUT_NONE, 0);
     }
-    std::string book_title = st.reader.session->Title();
+    std::string book_title = Book_Models().reader.session->Title();
     if (book_title.empty()) {
         book_title = info.title;
     }
@@ -334,7 +334,7 @@ void RenderTocList() {
     }
     lv_obj_clear_flag(title_lbl, LV_OBJ_FLAG_CLICKABLE);
 
-    std::string author = st.reader.session->Author();
+    std::string author = Book_Models().reader.session->Author();
     if (author.empty()) {
         author = info.author;
     }
@@ -362,7 +362,7 @@ void RenderTocList() {
     st.reader.toc_page_size = std::max(1, static_cast<int>(usable / std::max<lv_coord_t>(1, kTocRowH)));
     // 进入目录时 toc_list_page==-1：按当前章定位（须在算出 page_size 之后）
     if (st.reader.toc_list_page < 0) {
-        const int cur0 = st.reader.session->CurrentTocIndex();
+        const int cur0 = Book_Models().reader.session->CurrentTocIndex();
         st.reader.toc_list_page =
             (cur0 >= 0 && st.reader.toc_page_size > 0) ? (cur0 / st.reader.toc_page_size) : 0;
     }
@@ -379,7 +379,7 @@ void RenderTocList() {
         lv_obj_set_size(empty, list_w, std::max<lv_coord_t>(1, usable));
         Book_DisableScroll(empty);
         lv_obj_clear_flag(empty, LV_OBJ_FLAG_CLICKABLE);
-        Book_ShowMessage(empty, st.reader.session->LiveRelayoutPending() ?
+        Book_ShowMessage(empty, Book_Models().reader.session->LiveRelayoutPending() ?
             Lang::Strings::BOOK_TOC_BUILDING : Lang::Strings::BOOK_TOC_EMPTY);
         Book_FinishColRule(st.reader.content, col_rule);
         UpdateReadFooter();
@@ -400,23 +400,23 @@ void RenderTocList() {
 
     const int begin = st.reader.toc_list_page * st.reader.toc_page_size;
     const int end = std::min(toc_n, begin + st.reader.toc_page_size);
-    const int cur = st.reader.session->CurrentTocIndex();
+    const int cur = Book_Models().reader.session->CurrentTocIndex();
     const lv_font_t* row_font = Book_ItemFont();
     for (int i = begin; i < end; ++i) {
         std::string title;
         lv_coord_t indent = 0;
         int page_1based = -1;
-        if (const reader::TocEntry* ent = st.reader.session->TocAt(i)) {
+        if (const reader::TocEntry* ent = Book_Models().reader.session->TocAt(i)) {
             title = ent->title;
             indent = std::min<uint16_t>(ent->depth, 3) * 12;
             if (toc_has_page) {
                 page_1based = ent->first_page + 1;
             }
         }
-        if (title.empty() || (st.reader.session->Info().format != reader::BookFormat::kEpub &&
+        if (title.empty() || (Book_Models().reader.session->Info().format != reader::BookFormat::kEpub &&
                               (title == "未知" || title == "未命名"))) {
             char b[48];
-            std::snprintf(b, sizeof(b), st.reader.session->IsPageImagesMode() ? Lang::Strings::BOOK_PAGE_FMT : Lang::Strings::BOOK_CHAPTER_FMT, i + 1);
+            std::snprintf(b, sizeof(b), Book_Models().reader.session->IsPageImagesMode() ? Lang::Strings::BOOK_PAGE_FMT : Lang::Strings::BOOK_CHAPTER_FMT, i + 1);
             title = b;
         }
         const bool is_cur = (i == cur);

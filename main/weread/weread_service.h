@@ -43,6 +43,9 @@ public:
     /** 从远端同步书架并更新本地缓存。 */
     virtual bool SyncShelf(std::vector<RemoteBook>& out, Error& error) = 0;
 
+    virtual Error DownloadBook(const RemoteBook& book, void (*progress)(int, void*) = nullptr,
+                               void* progress_user = nullptr) = 0;
+
     /** 读取指定书籍的远端阅读进度。 */
     virtual bool GetProgress(const std::string& book_id, RemoteProgress& out, Error& error) = 0;
 };
@@ -71,13 +74,18 @@ public:
     /** 请求指定书籍的远端阅读进度。 */
     bool GetProgress(const std::string& book_id, RemoteProgress& out, Error& error) override;
 
+    /** worker 线程下载并校验 EPUB，成功后替换本地副本。 */
+    Error DownloadBook(const RemoteBook& book, void (*progress)(int, void*) = nullptr,
+                       void* progress_user = nullptr) override;
+
     /** 返回最近一次操作记录的错误类别。 */
     Error LastError() const { return last_error_; }
 
 private:
     /** 执行一个 HTTP 请求，必要时载入会话并统一设置请求头。 */
     bool Request(const char* method, const std::string& path, const std::string& body,
-                 std::string& response, int& status, bool allow_unauthenticated = false);
+                 std::string& response, int& status, bool allow_unauthenticated = false,
+                 const char* referer = nullptr, const char* epub_path = nullptr);
 
     /** 确保网络已连接；失败时设置 last_error_。 */
     bool EnsureNetwork();

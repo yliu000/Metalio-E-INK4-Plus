@@ -100,7 +100,7 @@ void HideReadChrome() {
     st.reader.read_chrome = BookUiState::ReadChrome::kReading;
     // 设置卡片盖在正文上：关掉即可，不必重绘；目录整页需恢复正文
     SyncReaderAaForImmersion(true);
-    if (was_overlay && !was_settings && st.reader.session && st.reader.session->IsOpen() &&
+    if (was_overlay && !was_settings && Book_Models().reader.session && Book_Models().reader.session->IsOpen() &&
         st.reader.content != nullptr) {
         CancelListCoverFill();  // 目录封面槽将随 content 重建销毁
         ApplyReaderPageGeometry(ReaderGeomMode::kImmersive);
@@ -209,7 +209,7 @@ void EnsureSettingsSheetAfterLayout() {
 
 void ShowReadSettingsSheet(bool default_duration) {
     auto& st = Book_State();
-    if (st.reader.read_scr == nullptr || st.reader.opening.load() || !st.reader.session || !st.reader.session->IsOpen()) {
+    if (st.reader.read_scr == nullptr || st.reader.opening.load() || !Book_Models().reader.session || !Book_Models().reader.session->IsOpen()) {
         return;
     }
     if (ReaderPageImagesHint()) CancelPageImageLoad();

@@ -3,7 +3,7 @@
 #include "display/ui_qrcode.h"
 #include "fontpack_lvgl.h"
 #include "haptic_feedback.h"
-#include "reader/weread_service.h"
+#include "weread/weread_service.h"
 #include "screen_common.h"
 #include "ui_scale.h"
 #include "vk_key_handler.h"

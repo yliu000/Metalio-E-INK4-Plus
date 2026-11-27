@@ -63,6 +63,7 @@ struct ListCoverDoneMsg {
 
 struct ListCoverItem {
     reader::BookInfo info; // 当前可见书籍的属性快照
+    std::shared_ptr<reader::book_screen::IBookModel> model; // 非本地数据源的封面加载器
     int max_w = 0; // 封面目标最大宽度，零表示仅补属性
     int max_h = 0; // 封面目标最大高度，零表示仅补属性
     size_t target = 0; // 同一代次中的 UI 目标下标
@@ -70,6 +71,7 @@ struct ListCoverItem {
 
 struct ListCoverFillWork {
     uint32_t token = 0; // 请求代次，用于丢弃离页或翻页后的结果
+    std::shared_ptr<std::atomic<bool>> cancelled;
     bool load_metadata = false; // 书架名称页在首帧后补全文件属性
     bool load_progress = false; // 在 UI 线程快照偏好
     std::vector<ListCoverItem> items; // 当前页可见项，按显示顺序补全
@@ -95,6 +97,7 @@ void EnqueueListCoverFill(const reader::BookInfo& info, int max_w, int max_h, lv
     auto& st = Book_State();
     BookUiState::ListCoverPending p;
     p.info = info;
+    p.model.reset();
     p.max_w = max_w;
     p.max_h = max_h;
     p.host = host;
@@ -102,6 +105,21 @@ void EnqueueListCoverFill(const reader::BookInfo& info, int max_w, int max_h, lv
     st.shelf.list_cover_pending.push_back(std::move(p));
 } catch (const std::bad_alloc&) {
     ESP_LOGW(TAG, "cover request allocation failed; keep placeholder");
+}
+
+void EnqueueModelCoverFill(std::shared_ptr<reader::book_screen::IBookModel> model,
+                           int max_w, int max_h, lv_obj_t* host, reader::RasterImage* slot) try {
+    if (!model || host == nullptr || max_w <= 0 || max_h <= 0) return;
+    auto& st = Book_State();
+    BookUiState::ListCoverPending pending;
+    pending.model = std::move(model);
+    pending.max_w = max_w;
+    pending.max_h = max_h;
+    pending.host = host;
+    pending.slot = slot;
+    st.shelf.list_cover_pending.push_back(std::move(pending));
+} catch (const std::bad_alloc&) {
+    ESP_LOGW(TAG, "model cover request allocation failed; keep placeholder");
 }
 
 static void ListCoverHostDeleted(lv_event_t* event) {
@@ -172,6 +190,19 @@ static void RunListCoverWork(ListCoverFillWork* work) {
             break;
         }
         try {
+            if (item.model) {
+                const auto result = item.model->LoadCover(item.max_w, item.max_h, done->cover,
+                                                           work->cancelled.get());
+                if (!result) {
+                    if (result.code != reader::book_screen::ModelResultCode::kCancelled)
+                        ESP_LOGW(TAG, "model cover load failed: %s", result.message.c_str());
+                }
+                const auto& metadata = item.model->Metadata();
+                done->info.title = metadata.title;
+                done->info.author = metadata.author;
+                done->info.format = metadata.format;
+                done->metadata_ready = false; // 抽象元数据在建立书架项时已经映射，不做本地 stat/progress 查询。
+            } else {
             sd_access::Transaction access;
             if (!access || sd_access::IsQuiescing()) {
                 break;
@@ -209,6 +240,7 @@ static void RunListCoverWork(ListCoverFillWork* work) {
                 }
             }
             done->info = std::move(item.info);
+            }
         } catch (const std::bad_alloc&) {
             ESP_LOGW(TAG, "visible entry allocation failed; keep placeholder");
             continue;
@@ -269,6 +301,15 @@ void ScheduleListCoverFill() {
         return;
     }
     work->token = token;
+    try {
+        if (!st.shelf.list_cover_cancel) {
+            st.shelf.list_cover_cancel = std::make_shared<std::atomic<bool>>(false);
+        }
+        work->cancelled = st.shelf.list_cover_cancel;
+    } catch (const std::bad_alloc&) {
+        ESP_LOGW(TAG, "cover cancellation state allocation failed; keep placeholders");
+        return;
+    }
     work->load_metadata = st.shelf.back_root == BookUiState::NavRoot::kShelf &&
         st.shelf.list_scr && lv_screen_active() == st.shelf.list_scr;
     work->load_progress = work->load_metadata && BookReaderPrefsShowShelfProgress() != 0;
@@ -283,10 +324,11 @@ void ScheduleListCoverFill() {
                 ++target;
             }
             if (target == s_list_targets.size()) {
-                s_list_targets.push_back({pending.host, pending.slot, pending.info.format});
+                const auto format = pending.model ? pending.model->Metadata().format : pending.info.format;
+                s_list_targets.push_back({pending.host, pending.slot, format});
                 lv_obj_add_event_cb(pending.host, ListCoverHostDeleted, LV_EVENT_DELETE, nullptr);
             }
-            work->items.push_back({pending.info, pending.max_w, pending.max_h, target});
+            work->items.push_back({pending.info, pending.model, pending.max_w, pending.max_h, target});
         }
         {
             std::lock_guard<std::mutex> lock(s_list_work_mutex);
@@ -399,13 +441,13 @@ void AsyncDetailCoverDone(void* user_data) {
         return;
     }
 
-    if (st.shelf.selected >= 0 && st.shelf.selected < static_cast<int>(st.shelf.books.size()) &&
-        st.shelf.books[static_cast<size_t>(st.shelf.selected)].path == msg->path) {
+    if (st.shelf.selected >= 0 && st.shelf.selected < static_cast<int>(Book_Models().shelf.books.size()) &&
+        Book_Models().shelf.books[static_cast<size_t>(st.shelf.selected)].path == msg->path) {
         if (!msg->title.empty()) {
-            st.shelf.books[static_cast<size_t>(st.shelf.selected)].title = msg->title;
+            Book_Models().shelf.books[static_cast<size_t>(st.shelf.selected)].title = msg->title;
         }
-        st.shelf.books[static_cast<size_t>(st.shelf.selected)].author = msg->author;
-        UpdateDetailMetaLabels(st.shelf.books[static_cast<size_t>(st.shelf.selected)]);
+        Book_Models().shelf.books[static_cast<size_t>(st.shelf.selected)].author = msg->author;
+        UpdateDetailMetaLabels(Book_Models().shelf.books[static_cast<size_t>(st.shelf.selected)]);
     }
 
     if (msg->cover != nullptr && msg->cover_ok && !msg->cover->empty()) {
@@ -452,15 +494,14 @@ void DetailCoverWorker(void* arg) {
 // 无旁路时后台读文件内封面；有旁路则 CreateDetailScreen 已同步显示。
 void StartDetailCoverWorker(int book_index) {
     auto& st = Book_State();
-    if (book_index < 0 || book_index >= static_cast<int>(st.shelf.books.size())) {
+    if (book_index < 0 || book_index >= static_cast<int>(Book_Models().shelf.books.size())) {
         return;
     }
     const uint32_t token = st.detail.detail_cover_token.fetch_add(1) + 1;
-    st.detail.detail_format = st.shelf.books[static_cast<size_t>(book_index)].format;
 
     auto* ctx = new DetailCoverWorkerArg{};
     ctx->token = token;
-    ctx->info = st.shelf.books[static_cast<size_t>(book_index)];
+    ctx->info = Book_Models().shelf.books[static_cast<size_t>(book_index)];
     ctx->max_w = CoverFrameInner(st.detail.detail_cover_fw);
     ctx->max_h = CoverFrameInner(st.detail.detail_cover_fh);
     BaseType_t created =

@@ -1,11 +1,14 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 
 #include <lvgl.h>
 
 #include "reader/reader.h"
 #include "ui_scale.h"
+
+namespace reader::book_screen { class IReaderModel; }
 
 // 源值对齐 397 book_screen；经 UiSx/UiSy 同比例到 470
 constexpr lv_coord_t kOpenBarW = UiSx(320);
@@ -18,6 +21,9 @@ constexpr uint32_t kReadTimeCheckpointMs = 45000;
 
 /** @brief 创建正文阅读页 */
 lv_obj_t* CreateReaderScreen(const reader::BookInfo& info);
+/** @brief 使用注入的阅读数据模型创建正文页；模型由页面阅读生命周期持有。 */
+lv_obj_t* CreateReaderScreen(const reader::BookInfo& info,
+                             std::unique_ptr<reader::book_screen::IReaderModel> model);
 /** @brief 从目录/设置等返回已有正文屏 */
 lv_obj_t* ResumeReaderScreen();
 /** @brief 渲染当前正文页 */

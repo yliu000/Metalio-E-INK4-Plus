@@ -1,10 +1,12 @@
 #include "weread_status_screen.h"
 
 #include "book_screen/book_screen.h"
+#include "book_screen/book_screen_priv.h"
+#include "book_screen/shelf/book_bookshelf.h"
 #include "weread_login_screen.h"
-#include "weread_shelf_screen.h"
+#include "weread_shelf_model.h"
 #include "fontpack_lvgl.h"
-#include "reader/weread_service.h"
+#include "weread/weread_service.h"
 #include "screen_common.h"
 #include "ui_scale.h"
 
@@ -12,6 +14,18 @@
 #include <freertos/task.h>
 #include <esp_log.h>
 #include <cstdint>
+#include <memory>
+
+/** UI thread: create the shared shelf UI with the WeRead data model. */
+lv_obj_t* CreateWeReadShelfScreen() {
+    auto* screen = CreateBookshelfScreen(Book_State().shelf,
+                                         std::make_shared<reader::weread::ui::WeReadShelfModel>(),
+                                         "微信读书", [] {
+        return CreateWeReadLoginScreen(CreateWeReadShelfScreen, BookScreen::Create);
+    });
+    Book_State().shelf.return_to_shelf = CreateWeReadShelfScreen;
+    return screen;
+}
 
 namespace {
 // 只有 UI 线程读写这两个变量。worker 只携带创建时的代次编号。

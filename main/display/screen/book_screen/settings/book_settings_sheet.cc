@@ -535,7 +535,7 @@ static void SheetScrollEnd(lv_event_t* e) {
     if (target == settings.reader_sheet_scroll && settings.reader_sheet_scrolling) {
         settings.reader_sheet_scrolling = false;
         EpdSetUiScrolling(false);
-        const auto& session=Book_State().reader.session;
+        const auto& session=Book_Models().reader.session;
         if(tab==0 && session && (s_toc_count!=session->TocCount() ||
             s_toc_building!=session->LiveRelayoutPending() ||
             s_toc_home!=session->TocStartsAfterFirstPage())) RequestSettingsSheetPaint();
@@ -543,7 +543,7 @@ static void SheetScrollEnd(lv_event_t* e) {
 }
 static bool SheetNavigationReady() {
     const auto& st = Book_State();
-    if (!st.reader.session || !st.reader.session->IsOpen() || st.reader.prefs_reopen_pending ||
+    if (!Book_Models().reader.session || !Book_Models().reader.session->IsOpen() || st.reader.prefs_reopen_pending ||
         st.reader.layout_again || st.reader.opening.load()) return false;
     return !st.reader.deferred_cleanup && !st.reader.standby_paused;
 }
@@ -568,7 +568,7 @@ static void SheetChapterAsync(void* data) {
     auto& st=Book_State();
     if(!SheetNavigationReady() || st.reader.read_chrome!=BookUiState::ReadChrome::kSettings)return;
     const int delta=static_cast<int>(reinterpret_cast<intptr_t>(data));
-    const auto kind=st.reader.session->IsPageImagesMode() ? reader::BookSession::NavigationKind::kDelta
+    const auto kind=Book_Models().reader.session->IsPageImagesMode() ? reader::BookSession::NavigationKind::kDelta
                                                         : reader::BookSession::NavigationKind::kChapterDelta;
     if(RequestReaderNavigation(kind, delta)) {
         RequestRenderReaderPage();
@@ -882,7 +882,7 @@ static void SheetInlineImagesToggle(lv_event_t* e) {
     lv_event_stop_bubbling(e);
     BookReaderPrefsSetInlineImages(!BookReaderPrefsInlineImages());
     RequestSettingsSheetPaint();
-    const auto& session = Book_State().reader.session;
+    const auto& session = Book_Models().reader.session;
     if (session && session->Info().format == reader::BookFormat::kTxt) return;
     ScheduleLayoutApply(false);
 }
@@ -1000,10 +1000,38 @@ static void AddSwitchRow(lv_obj_t* body, const char* title, lv_event_cb_t event,
     s_switch_rows.push_back({button, knob, event, button_w});
     RefreshSwitchRows();
 }
-static void BuildSheetSettings(lv_obj_t* body) {
+struct ReaderSettingsData {
+    int orient;
+    int background;
+    int writing_mode;
+    int antialias;
+    int underline_mode;
+    int shake_turn;
+    int page_turn;
+    int footer_mask;
+    int text_direction;
+    int shake_level;
+    int auto_turn_seconds;
+};
+
+static ReaderSettingsData ReadReaderSettings() {
+    return {
+        .orient = BookReaderPrefsOrient(),
+        .background = BookReaderPrefsBackground(),
+        .writing_mode = BookReaderPrefsWritingMode(),
+        .antialias = BookReaderPrefsAntialias(),
+        .underline_mode = BookReaderPrefsUnderlineMode(),
+        .shake_turn = BookReaderPrefsShakeTurn(),
+        .page_turn = BookReaderPrefsPageTurn(),
+        .footer_mask = BookReaderPrefsFooterMask(),
+        .text_direction = BookReaderPrefsTextDirection(),
+        .shake_level = BookReaderPrefsShakeLevel(),
+        .auto_turn_seconds = BookReaderPrefsAutoTurnSeconds(),
+    };
+}
+
+static void BuildSheetSettings(lv_obj_t* body, int page, const ReaderSettingsData& prefs) {
     using namespace Lang::Strings;
-    auto& settings = Book_State().settings;
-    const int page = settings.reader_settings_page;
     lv_obj_update_layout(body);
     const int width = lv_obj_get_content_width(body);
     if (page == kSettingsHome) {
@@ -1011,17 +1039,17 @@ static void BuildSheetSettings(lv_obj_t* body) {
             kSettingsWriting, kSettingsAntialias, kSettingsSpacing, kSettingsUnderline, kSettingsTurning};
         const char* titles[] = {BOOK_ORIENT_TITLE, BOOK_CHAPTER_PROGRESS, BOOK_TAP_ZONES_TITLE,
             BOOK_BACKGROUND_TITLE, BOOK_WRITING_TITLE, BOOK_ANTIALIAS, BOOK_SPACING_TITLE, BOOK_UNDERLINE, BOOK_TURN_TITLE};
-        const char* orientation = BookReaderPrefsOrient() == kBookReaderOrientAuto ? BOOK_ORIENT_AUTO :
-            BookReaderPrefsOrient() == kBookReaderOrientLandLeft ? BOOK_ORIENT_LAND_LEFT :
-            BookReaderPrefsOrient() == kBookReaderOrientLandRight ? BOOK_ORIENT_LAND_RIGHT : BOOK_ORIENT_PORTRAIT;
-        const int bg = BookReaderPrefsBackground();
+        const char* orientation = prefs.orient == kBookReaderOrientAuto ? BOOK_ORIENT_AUTO :
+            prefs.orient == kBookReaderOrientLandLeft ? BOOK_ORIENT_LAND_LEFT :
+            prefs.orient == kBookReaderOrientLandRight ? BOOK_ORIENT_LAND_RIGHT : BOOK_ORIENT_PORTRAIT;
+        const int bg = prefs.background;
         const char* values[] = {orientation, BOOK_FOOTER_BOTTOM, BookTapZonesIsDefault() ? BOOK_DEFAULT : BOOK_CUSTOM,
             bg == 0 ? COMMON_OFF : bg == 1 ? BOOK_BACKGROUND_GRID : bg == 2 ? BOOK_BACKGROUND_DOTS : BOOK_CUSTOM,
-            BookReaderPrefsWritingMode() ? BOOK_WRITING_VERTICAL : BOOK_WRITING_HORIZONTAL,
-            BookReaderPrefsAntialias() ? (TextValue(BookTextOption::AaStrength) == 0 ? BOOK_AA_LOW : TextValue(BookTextOption::AaStrength) == 1 ? BOOK_AA_MEDIUM : BOOK_AA_HIGH) : COMMON_OFF,
-            BOOK_CUSTOM, BookReaderPrefsUnderlineMode() == 0 ? BOOK_TAP_ZONE_NONE : BookReaderPrefsUnderlineMode() == 1 ? BOOK_UNDERLINE_SOLID : BOOK_UNDERLINE_DASHED,
-            ReaderAutoTurnEnabled() ? BOOK_AUTO_TURN : BookReaderPrefsShakeTurn() ? BOOK_SHAKE_TURN :
-                BookReaderPrefsPageTurn() == kBookReaderPageTurnWipe ? BOOK_TURN_PUSH : BOOK_TURN_SLIDE};
+            prefs.writing_mode ? BOOK_WRITING_VERTICAL : BOOK_WRITING_HORIZONTAL,
+            prefs.antialias ? (TextValue(BookTextOption::AaStrength) == 0 ? BOOK_AA_LOW : TextValue(BookTextOption::AaStrength) == 1 ? BOOK_AA_MEDIUM : BOOK_AA_HIGH) : COMMON_OFF,
+            BOOK_CUSTOM, prefs.underline_mode == 0 ? BOOK_TAP_ZONE_NONE : prefs.underline_mode == 1 ? BOOK_UNDERLINE_SOLID : BOOK_UNDERLINE_DASHED,
+            ReaderAutoTurnEnabled() ? BOOK_AUTO_TURN : prefs.shake_turn ? BOOK_SHAKE_TURN :
+                prefs.page_turn == kBookReaderPageTurnWipe ? BOOK_TURN_PUSH : BOOK_TURN_SLIDE};
         const int gap = UiSx(10), card_w = (width - 2 * gap) / 3, card_h = UiSy(82);
         lv_obj_set_layout(body, LV_LAYOUT_NONE);
         for (int i = 0; i < 9; ++i) {
@@ -1056,7 +1084,7 @@ static void BuildSheetSettings(lv_obj_t* body) {
         const auto* labels = background ? background_labels : orientation_labels;
         const auto* values = background ? background_values : orientation_values;
         const auto event = background ? SheetBackground : OnSheetOrientMode;
-        const int selected = background ? BookReaderPrefsBackground() : BookReaderPrefsOrient();
+        const int selected = background ? prefs.background : prefs.orient;
         const int gap = UiSx(8), w = (width - 3 * gap) / 4;
         auto* row = SheetBox(body, width, UiSy(170));
         for (int i = 0; i < 4; ++i) {
@@ -1068,16 +1096,16 @@ static void BuildSheetSettings(lv_obj_t* body) {
         const int column = SettingsColumn(body, {BOOK_CHAPTER_PROGRESS, BOOK_FOOTER_LAYOUT});
         const char* fields[] = {BOOK_FOOTER_TITLE, BOOK_FOOTER_TIME, BOOK_FOOTER_PROGRESS, BOOK_FOOTER_BATTERY};
         const int bits[] = {kBookReaderFooterTitle, kBookReaderFooterTime, kBookReaderFooterProgress, kBookReaderFooterBattery};
-        SettingsRow(body, BOOK_CHAPTER_PROGRESS, 4, fields, OnSheetFooterBitToggle, bits, BookReaderPrefsFooterMask(), true, 0, column);
+        SettingsRow(body, BOOK_CHAPTER_PROGRESS, 4, fields, OnSheetFooterBitToggle, bits, prefs.footer_mask, true, 0, column);
         const char* layouts[] = {BOOK_FOOTER_BOTTOM}; const int values[] = {0};
         SettingsRow(body, BOOK_FOOTER_LAYOUT, 1, layouts, nullptr, values, 0, false, 0, column);
     } else if (page == kSettingsWriting) {
         const int column = SettingsColumn(body, {BOOK_WRITING_TITLE, BOOK_TEXT_DIRECTION, BOOK_INLINE_IMAGES});
         const char* labels[] = {BOOK_WRITING_HORIZONTAL, BOOK_WRITING_VERTICAL}; const int values[] = {0, 1};
-        SettingsRow(body, BOOK_WRITING_TITLE, 2, labels, SheetWritingMode, values, BookReaderPrefsWritingMode(), false, 0, column);
-        if (BookReaderPrefsWritingMode()) {
+        SettingsRow(body, BOOK_WRITING_TITLE, 2, labels, SheetWritingMode, values, prefs.writing_mode, false, 0, column);
+        if (prefs.writing_mode) {
             const char* directions[] = {BOOK_TEXT_LEFT_TO_RIGHT, BOOK_TEXT_RIGHT_TO_LEFT};
-            SettingsRow(body, BOOK_TEXT_DIRECTION, 2, directions, SheetTextDirection, values, BookReaderPrefsTextDirection(), false, 0, column);
+            SettingsRow(body, BOOK_TEXT_DIRECTION, 2, directions, SheetTextDirection, values, prefs.text_direction, false, 0, column);
         }
         AddSwitchRow(body, BOOK_INLINE_IMAGES, SheetInlineImagesToggle, column);
     } else if (page == kSettingsAntialias) {
@@ -1107,17 +1135,17 @@ static void BuildSheetSettings(lv_obj_t* body) {
     } else if (page == kSettingsUnderline) {
         const int column = SettingsColumn(body, {BOOK_UNDERLINE, BOOK_UNDERLINE_POSITION});
         const char* labels[] = {BOOK_TAP_ZONE_NONE, BOOK_UNDERLINE_SOLID, BOOK_UNDERLINE_DASHED}; const int values[] = {0, 1, 2};
-        SettingsRow(body, BOOK_UNDERLINE, 3, labels, OnSheetUnderlineMode, values, BookReaderPrefsUnderlineMode(), false, 0, column);
+        SettingsRow(body, BOOK_UNDERLINE, 3, labels, OnSheetUnderlineMode, values, prefs.underline_mode, false, 0, column);
         AddNumericRow(body, BOOK_UNDERLINE_POSITION, static_cast<int>(BookTextOption::UnderlineOffset),
                       TextValue(BookTextOption::UnderlineOffset), -12, 12, 2, true, column);
     } else if (page == kSettingsTurning) {
         const int column = SettingsColumn(body, {BOOK_TURN_TITLE, BOOK_AUTO_TURN, BOOK_TURN_INTERVAL, BOOK_SHAKE_TURN, BOOK_SHAKE_LEVEL});
         const char* labels[] = {BOOK_TURN_SLIDE, BOOK_TURN_PUSH}; const int values[] = {kBookReaderPageTurnSlide, kBookReaderPageTurnWipe};
-        SettingsRow(body, BOOK_TURN_TITLE, 2, labels, SheetPageTurn, values, BookReaderPrefsPageTurn(), false, 0, column);
+        SettingsRow(body, BOOK_TURN_TITLE, 2, labels, SheetPageTurn, values, prefs.page_turn, false, 0, column);
         AddSwitchRow(body, BOOK_SHAKE_TURN, SheetShakeTurnToggle, column);
-        AddNumericRow(body, BOOK_SHAKE_LEVEL, kAdjustShake, BookReaderPrefsShakeLevel(), 1, 5, 1, true, column);
+        AddNumericRow(body, BOOK_SHAKE_LEVEL, kAdjustShake, prefs.shake_level, 1, 5, 1, true, column);
         AddSwitchRow(body, BOOK_AUTO_TURN, SheetAutoTurnToggle, column);
-        AddNumericRow(body, BOOK_TURN_INTERVAL, kAdjustAutoTurn, BookReaderPrefsAutoTurnSeconds(), 5, 45, 1, true, column);
+        AddNumericRow(body, BOOK_TURN_INTERVAL, kAdjustAutoTurn, prefs.auto_turn_seconds, 5, 45, 1, true, column);
     }
 }
 static int SettingsBodyHeight(int page) {
@@ -1399,7 +1427,7 @@ static void BuildSheetFonts(lv_obj_t* body) {
     }
 }
 static void BuildSheetToc(lv_obj_t* body) {
-    auto& st = Book_State(); auto& session = *st.reader.session;
+    auto& st = Book_State(); auto& session = *Book_Models().reader.session;
     // Chapter metadata is already loaded. Submit the complete card once;
     // flushing a transient hint starts panel power-up during row allocation.
     lv_obj_update_layout(body);
@@ -1485,7 +1513,7 @@ static void BindTocRows() {
     const int first=std::clamp<int>(lv_obj_get_scroll_y(s_toc_list)/s_toc_height,0,std::max(0,s_toc_items-int(s_toc_rows.size())));
     if(first==s_toc_first)return;
     s_toc_binding=true;s_toc_first=first;
-    auto& session=*Book_State().reader.session;
+    auto& session=*Book_Models().reader.session;
     const int width=lv_obj_get_width(s_toc_list);
     const int current_chapter = session.CurrentTocIndex();
     const bool at_home = s_toc_home && session.BookCurrentPage() == 0;
@@ -1575,7 +1603,7 @@ static void BookmarkMessage(const std::string& text) {
 }
 static void BookmarkRequestAsync(void* data) {
     std::unique_ptr<BookmarkRequest> request(static_cast<BookmarkRequest*>(data));
-    auto& st=Book_State();auto* session=st.reader.session.get();
+    auto& st=Book_State();auto* session=Book_Models().reader.session.get();
     if(StandbyScreen::IsActive() || !session || !session->IsOpen() || session->Info().path!=request->path ||
        st.reader.read_chrome!=BookUiState::ReadChrome::kSettings)return;
     try {
@@ -1619,9 +1647,9 @@ static void BookmarkRequestAsync(void* data) {
     } catch(const std::bad_alloc&) { BookmarkMessage(Lang::Strings::COMMON_MEMORY_RETRY); }
 }
 static void QueueBookmarkAction(BookmarkAction action,uint32_t id=0) {
-    auto& st=Book_State();if(!st.reader.session)return;
+    if(!Book_Models().reader.session)return;
     try {
-    auto* request=new(std::nothrow) BookmarkRequest{action,id,st.reader.session->Info().path};
+    auto* request=new(std::nothrow) BookmarkRequest{action,id,Book_Models().reader.session->Info().path};
     if(request && !BookLvAsync(BookmarkRequestAsync,request))delete request;
     } catch(const std::bad_alloc&) { BookmarkMessage(Lang::Strings::COMMON_MEMORY_RETRY); }
 }
@@ -1641,7 +1669,7 @@ static void BindBookmarkContent(lv_obj_t* object,uint32_t id) {
     lv_obj_add_event_cb(object,BookmarkContentEvent,LV_EVENT_LONG_PRESSED,reinterpret_cast<void*>(static_cast<uintptr_t>(id)));
 }
 static void BuildSheetBookmarks(lv_obj_t* body) {
-    auto& st=Book_State();auto& session=*st.reader.session;
+    auto& st=Book_State();auto& session=*Book_Models().reader.session;
     const auto& entries=session.BookmarkStore().Entries();
     lv_obj_update_layout(body);
     const int width=lv_obj_get_content_width(body);
@@ -1785,7 +1813,7 @@ static void BuildSheetBookmarks(lv_obj_t* body) {
 }
 
 static void BuildSheetDuration(lv_obj_t* body) {
-    auto& session = *Book_State().reader.session;
+    auto& session = *Book_Models().reader.session;
     lv_obj_update_layout(body);
     const int width = lv_obj_get_content_width(body);
     auto* bookmark = SheetButton(body, "", UiSx(34), UiSy(34), BookmarkActionEvent, kBookmarkAdd, session.CurrentPageBookmarkId() != 0);
@@ -1882,8 +1910,8 @@ bool RefreshReadingSheetInPlace() {
     if (s_live_tab == 3 && s_live_settings_page != st.settings.reader_settings_page) return false;
     if (s_live_tab == 3 && (st.settings.reader_settings_page == kSettingsHome || st.settings.reader_settings_page == kSettingsWriting)) return false;
     if(s_live_tab==0) {
-        if(!st.reader.session || !s_toc_count || st.reader.session->TocCount()!=s_toc_count ||
-            st.reader.session->TocStartsAfterFirstPage()!=s_toc_home)return false;
+        if(!Book_Models().reader.session || !s_toc_count || Book_Models().reader.session->TocCount()!=s_toc_count ||
+            Book_Models().reader.session->TocStartsAfterFirstPage()!=s_toc_home)return false;
         s_toc_first=-1;
         BindTocRows();
         return true;
@@ -1915,15 +1943,15 @@ bool RefreshReadingSheetInPlace() {
         else continue;
         SetLiveSheetButton(binding.button,binding.mask?(selected&binding.value)!=0:selected==binding.value);
     }
-    if(st.reader.session && s_bookmark_button) {
+    if(Book_Models().reader.session && s_bookmark_button) {
         const bool ready=SheetNavigationReady();
-        const bool active=ready && st.reader.session->CurrentPageBookmarkId()!=0;
+        const bool active=ready && Book_Models().reader.session->CurrentPageBookmarkId()!=0;
         SetLiveSheetButton(s_bookmark_button,active);
         lv_obj_set_style_image_recolor(s_bookmark_icon,active?lv_color_white():lv_color_black(),0);
-        SetSheetBtnEnabled(s_bookmark_button,ready && st.reader.session->BookmarkStore().Error().empty());
+        SetSheetBtnEnabled(s_bookmark_button,ready && Book_Models().reader.session->BookmarkStore().Error().empty());
     }
-    if(st.reader.session && s_duration_value) {
-        auto& session=*st.reader.session;
+    if(Book_Models().reader.session && s_duration_value) {
+        auto& session=*Book_Models().reader.session;
         const uint32_t seconds=session.ReadingSeconds();
         char value[64];std::snprintf(value,sizeof(value),Lang::Strings::BOOK_DURATION_HM_FMT,seconds/3600,seconds%3600/60);
         lv_label_set_text(s_duration_value,value);
@@ -2049,11 +2077,11 @@ void SelectReadingSheetTab(int tab) {
 }
 void BuildReadingBottomSheet() {
     auto& st = Book_State();auto* sheet = st.settings.settings_sheet;
-    if (!sheet || !lv_obj_is_valid(sheet) || !st.reader.session) return;
+    if (!sheet || !lv_obj_is_valid(sheet) || !Book_Models().reader.session) return;
     EpdFlashGuard display_guard;
-    if(st.settings.bookmark_ui_path!=st.reader.session->Info().path) {
+    if(st.settings.bookmark_ui_path!=Book_Models().reader.session->Info().path) {
         ResetBookmarkSelection();st.settings.bookmark_group=0;st.settings.reader_scroll[2]=0;
-        st.settings.bookmark_ui_path=st.reader.session->Info().path;
+        st.settings.bookmark_ui_path=Book_Models().reader.session->Info().path;
     }
     CancelListCoverFill();
     ClearSettingsSheetWidgetRefs();lv_obj_clean(sheet);
@@ -2105,7 +2133,7 @@ void BuildReadingBottomSheet() {
     else if (st.settings.reader_tab == 1) BuildSheetFonts(body);
     else if (st.settings.reader_tab == kDurationTab) BuildSheetDuration(body);
     else if (st.settings.reader_tab == 2) BuildSheetBookmarks(body);
-    else BuildSheetSettings(body);
+    else BuildSheetSettings(body, st.settings.reader_settings_page, ReadReaderSettings());
     auto* nav = SheetBox(sheet, sheet_width, nav_h);lv_obj_align(nav, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_obj_set_style_border_side(nav, LV_BORDER_SIDE_TOP, 0);
     lv_obj_set_style_border_width(nav, 0, 0);

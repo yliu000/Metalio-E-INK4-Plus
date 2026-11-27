@@ -385,8 +385,8 @@ void OnFontMultiRemove(lv_event_t* e) {
             fallback == st.settings.font_entries.end() ? kBookReaderDefaultFontFile : fallback->file.c_str();
         BookReaderPrefsSetFontFile(file, IsTtfFileName(file) ? 40 : 0);
         ReleaseBookFont();
-        if (st.reader.session && st.reader.session->IsOpen()) {
-            BindSessionLayoutPrefs(*st.reader.session);
+        if (Book_Models().reader.session && Book_Models().reader.session->IsOpen()) {
+            BindSessionLayoutPrefs(*Book_Models().reader.session);
             const bool keep_sheet = (st.reader.read_chrome == BookUiState::ReadChrome::kSettings);
             RenderReaderPage();
             if (keep_sheet) {

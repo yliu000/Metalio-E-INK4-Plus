@@ -39,6 +39,8 @@ LayoutCompletion layout_done, chapter_pages_done;
 }
 
 struct LayoutWorkerArg {
+    reader::BookSession* session; // 对应的 busy 标志保护会话直到 UI 消费完成消息。
+    const std::atomic<uint32_t>* active_token;
     uint32_t token = 0;
     reader::BookSession::LayoutAnchor anchor{};
 };
@@ -56,13 +58,13 @@ static void OnLayoutDone(uint32_t token, bool ok) {
         FinishDeferredCleanup();
         return;
     }
-    if (st.reader.prefs_reopen_pending || !mine || st.reader.content == nullptr || !st.reader.session) {
+    if (st.reader.prefs_reopen_pending || !mine || st.reader.content == nullptr || !Book_Models().reader.session) {
         return;
     }
     if (st.reader.layout_again) return;
     if (!ok) {
-        if (st.reader.session->Error() != reader::BookReadError::kCancelled)
-            ESP_LOGW(TAG, "layout worker failed error=%d", static_cast<int>(st.reader.session->Error()));
+        if (Book_Models().reader.session->Error() != reader::BookReadError::kCancelled)
+            ESP_LOGW(TAG, "layout worker failed error=%d", static_cast<int>(Book_Models().reader.session->Error()));
         // 后台索引失败时保留当前可读页，不自动重开并重复扫描整本书。
         st.reader.layout_hint_done_until_us = 0;
         StopLayoutHintTimer();
@@ -72,7 +74,7 @@ static void OnLayoutDone(uint32_t token, bool ok) {
     }
 
     InvalidateReaderPagePrefetch();
-    st.reader.session->CommitLiveRelayout(st.reader.layout_anchor);
+    Book_Models().reader.session->CommitLiveRelayout(st.reader.layout_anchor);
     const bool keep_sheet = (st.reader.read_chrome == BookUiState::ReadChrome::kSettings);
     RequestRenderReaderPage();
     if (keep_sheet) {
@@ -80,18 +82,17 @@ static void OnLayoutDone(uint32_t token, bool ok) {
     }
 
     // 正文绘制请求完成后再启动整书页数统计，避免争用字体任务和 SD。
-    if ((keep_sheet || !st.reader.session->NeedsChapterPageRebuild()) && !IsLayoutHintBusy()) {
+    if ((keep_sheet || !Book_Models().reader.session->NeedsChapterPageRebuild()) && !IsLayoutHintBusy()) {
         MarkLayoutHintDone();
     }
 }
 
 void LayoutWorker(void* arg) {
     auto* ctx = static_cast<LayoutWorkerArg*>(arg);
-    auto& st = Book_State();
     bool ok = false;
-    if (st.reader.session && ctx->token == st.reader.layout_token.load()) {
+    if (ctx->session && ctx->token == ctx->active_token->load()) {
         sd_access::Permit permit;
-        ok = st.reader.session->FinishLiveRelayout(ctx->anchor);
+        ok = ctx->session->FinishLiveRelayout(ctx->anchor);
     }
     layout_done.token = ctx->token;
     layout_done.ok = ok;
@@ -112,11 +113,11 @@ static void OnChapterPagesDone(uint32_t token, bool ok) {
         FinishDeferredCleanup();
         return;
     }
-    if (st.reader.prefs_reopen_pending || !mine || st.reader.content == nullptr || !st.reader.session) {
+    if (st.reader.prefs_reopen_pending || !mine || st.reader.content == nullptr || !Book_Models().reader.session) {
         return;
     }
     if (st.reader.layout_again) return;
-    st.reader.session->PollLayoutProgress();
+    Book_Models().reader.session->PollLayoutProgress();
     if (st.reader.read_chrome == BookUiState::ReadChrome::kSettings) {
         EnsureSettingsSheetAfterLayout();
     }
@@ -127,20 +128,19 @@ static void OnChapterPagesDone(uint32_t token, bool ok) {
         if (st.reader.read_chrome != BookUiState::ReadChrome::kReading) UpdateReadFooter();
         return;
     }
-    if (st.reader.session->NeedsChapterPageRebuild()) return;
+    if (Book_Models().reader.session->NeedsChapterPageRebuild()) return;
     MarkLayoutHintDone();
 }
 
 void ChapterPageWorker(void* arg) {
-    auto* ctx = static_cast<uint32_t*>(arg);
-    const uint32_t token = *ctx;
-    delete ctx;
-    auto& st = Book_State();
+    auto* ctx = static_cast<LayoutWorkerArg*>(arg);
+    const uint32_t token = ctx->token;
     bool ok = false;
-    if (st.reader.session && token == st.reader.chapter_pages_token.load()) {
+    if (ctx->session && token == ctx->active_token->load()) {
         sd_access::Permit permit;
-        ok = st.reader.session->FinishChapterPageTable();
+        ok = ctx->session->FinishChapterPageTable();
     }
+    delete ctx;
     chapter_pages_done.token = token;
     chapter_pages_done.ok = ok;
     chapter_pages_done.ready.store(true, std::memory_order_release);
@@ -159,15 +159,15 @@ void StartChapterPageWorker() {
     if (st.reader.deferred_cleanup || !st.reader.read_scr || !st.reader.content) return;
     if (st.reader.standby_paused || StandbyScreen::IsActive()) return;
     if (st.reader.opening.load() || st.reader.layout_busy.load() || st.reader.page_image_busy.load()) return;
-    if (st.reader.prefs_reopen_pending || !st.reader.session || !st.reader.session->NeedsChapterPageRebuild()) {
+    if (st.reader.prefs_reopen_pending || !Book_Models().reader.session || !Book_Models().reader.session->NeedsChapterPageRebuild()) {
         return;
     }
-    if (st.reader.session->LiveRelayoutPending()) return;
+    if (Book_Models().reader.session->LiveRelayoutPending()) return;
     if (st.reader.chapter_pages_busy.load()) return;
     const uint32_t token = st.reader.chapter_pages_token.fetch_add(1) + 1;
     st.reader.chapter_pages_busy.store(true);
     MarkLayoutHintBusy();
-    auto* ctx = new uint32_t(token);
+    auto* ctx = new LayoutWorkerArg{Book_Models().reader.session.get(), &st.reader.chapter_pages_token, token};
     BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
         ChapterPageWorker, "book_cpages", kOpenWorkerStack, ctx, tskIDLE_PRIORITY + 1, nullptr, 0,
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -181,17 +181,15 @@ void StartChapterPageWorker() {
 
 void StartLayoutWorker() {
     auto& st = Book_State();
-    if (ReaderPageWorkPending() && (!st.reader.session || !st.reader.session->HasCurrentPagePreview())) return;
+    if (ReaderPageWorkPending() && (!Book_Models().reader.session || !Book_Models().reader.session->HasCurrentPagePreview())) return;
     if (ReaderWorkersBusy() || st.reader.standby_paused || StandbyScreen::IsActive()) return;
-    if (st.reader.prefs_reopen_pending || !st.reader.session) {
+    if (st.reader.prefs_reopen_pending || !Book_Models().reader.session) {
         return;
     }
     const uint32_t token = st.reader.layout_token.fetch_add(1) + 1;
     st.reader.layout_busy.store(true);
     MarkLayoutHintBusy();
-    auto* ctx = new LayoutWorkerArg{};
-    ctx->token = token;
-    ctx->anchor = st.reader.layout_anchor;
+    auto* ctx = new LayoutWorkerArg{Book_Models().reader.session.get(), &st.reader.layout_token, token, st.reader.layout_anchor};
     BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
         LayoutWorker, "book_layout", kOpenWorkerStack, ctx, tskIDLE_PRIORITY + 1, nullptr, 0,
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -199,7 +197,7 @@ void StartLayoutWorker() {
         ESP_LOGE(TAG, "book_layout task failed");
         delete ctx;
         st.reader.layout_busy.store(false);
-        st.reader.session->ClearLivePreview();
+        Book_Models().reader.session->ClearLivePreview();
         st.reader.settings_resume_after_open = (st.reader.read_chrome == BookUiState::ReadChrome::kSettings);
         ReopenReaderAfterPrefsChange();
     }
@@ -232,7 +230,7 @@ void ReopenReaderAfterPrefsChange() {
     if (st.reader.opening.load()) {
         return;
     }
-    if (st.shelf.selected < 0 || st.shelf.selected >= static_cast<int>(st.shelf.books.size())) {
+    if (!Book_Models().reader.session || Book_Models().reader.current_book.path.empty()) {
         return;
     }
     // A token only rejects callbacks; it cannot stop a worker already reading session/font.
@@ -254,9 +252,9 @@ void ReopenReaderAfterPrefsChange() {
             CancelLayoutDebounce();
             CancelReaderPageWork();
             CancelPageImageLoad();
-            if (st.reader.session) {
-                st.reader.session->AbortTxtPaginate();
-                st.reader.session->AbortChapterPageTable();
+            if (Book_Models().reader.session) {
+                Book_Models().reader.session->AbortTxtPaginate();
+                Book_Models().reader.session->AbortChapterPageTable();
             }
             ESP_LOGI(TAG, "prefs reopen deferred: layout=%d chapters=%d image=%d",
                      st.reader.layout_busy.load(), st.reader.chapter_pages_busy.load(),
@@ -282,22 +280,28 @@ void ReopenReaderAfterPrefsChange() {
     const lv_coord_t vw = st.reader.viewport_w;
     const lv_coord_t vh = st.reader.viewport_h;
 
+    auto replacement = Book_Models().reader.session ? Book_Models().reader.session->CreateReplacement() : nullptr;
+    if (!replacement) {
+        ESP_LOGE(TAG, "reopen prefs: reader model cannot be recreated");
+        st.reader.settings_resume_after_open = false;
+        return;
+    }
     if (!RetireReaderSession()) {
         st.reader.prefs_reopen_timer = lv_timer_create(OnPrefsReopenReady, 50, nullptr);
         st.reader.prefs_reopen_pending = st.reader.prefs_reopen_timer != nullptr;
         return;
     }
     if (!ReloadBookFont()) ScreenShowToast(Lang::Strings::TTF_APPLY_FAILED);
-    st.reader.session = std::make_unique<reader::BookSession>();
-    BindSessionLayoutPrefs(*st.reader.session);
-    st.reader.session->SetViewport(vw, vh);
-    StartOpenWorker(st.shelf.selected);
+    Book_Models().reader.session = std::move(replacement);
+    BindSessionLayoutPrefs(*Book_Models().reader.session);
+    Book_Models().reader.session->SetViewport(vw, vh);
+    StartOpenWorker(Book_Models().reader.current_book);
 }
 
 void OnTocRowClicked(lv_event_t* e) {
     const int index = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
     auto& st = Book_State();
-    if (!st.reader.session || !st.reader.session->IsOpen()) {
+    if (!Book_Models().reader.session || !Book_Models().reader.session->IsOpen()) {
         return;
     }
     if (!RequestReaderNavigation(reader::BookSession::NavigationKind::kToc, index)) {
@@ -312,7 +316,7 @@ void OnReadContentClicked(lv_event_t* e) {
     if (st.reader.content == nullptr || lv_event_get_target(e) != st.reader.content) {
         return;
     }
-    if (st.reader.opening.load() || !st.reader.session || !st.reader.session->IsOpen()) {
+    if (st.reader.opening.load() || !Book_Models().reader.session || !Book_Models().reader.session->IsOpen()) {
         return;
     }
     if (st.reader.read_chrome == BookUiState::ReadChrome::kSettings) {

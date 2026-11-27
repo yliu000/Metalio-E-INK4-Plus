@@ -11,5 +11,5 @@
 #include "page_text_raster.h"
 #include "reader_types.h"
 #include "zip_reader.h"
-#include "weread_service.h"
-#include "weread_store.h"
+#include "weread/weread_service.h"
+#include "weread/weread_store.h"
