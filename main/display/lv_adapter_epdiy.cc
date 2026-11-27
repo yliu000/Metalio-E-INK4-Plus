@@ -114,6 +114,7 @@ LvAdapterEpdiy* LvAdapterEpdiy::Instance() {
 
 /** StartNetwork/激活占着 app_main：须另起 Tick 才能把顶栏刷到墨水屏（对齐 397 LVGL 任务） */
 static void DisplayTickTask(void* /*arg*/) {
+    int64_t last_stack_log_us = esp_timer_get_time();
     while (true) {
         auto* d = LvAdapterEpdiy::Instance();
         if (d != nullptr) {
@@ -122,6 +123,12 @@ static void DisplayTickTask(void* /*arg*/) {
             if (!StandbyScreen::IsActive() && MetalioKeys_TakeShutdownPulse()) {
                 PowerPolicy::GetInstance().RequestPowerOff();
             }
+        }
+        const int64_t now_us = esp_timer_get_time();
+        if (now_us - last_stack_log_us >= 30000000) {
+            ESP_LOGD("Display", "LVGL tick stack high-water mark=%u bytes",
+                     static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+            last_stack_log_us = now_us;
         }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
@@ -132,9 +139,14 @@ static void StartDisplayTickTaskOnce() {
     if (started) {
         return;
     }
+    // Stack size is in bytes. LVGL invalidation/timer work can nest deeply on
+    // partial refreshes, so leave headroom and log the remaining stack below.
+    if (xTaskCreatePinnedToCore(DisplayTickTask, "lv_epdiy_tick", 24 * 1024, nullptr, 2,
+                                nullptr, 1) != pdPASS) {
+        ESP_LOGE("Display", "failed to create LVGL tick task stack_bytes=%u", 24 * 1024);
+        return;
+    }
     started = true;
-    // 栈字节；对齐 397 LVGL 16KB（局刷深 + 部分页勿再往栈上塞大缓冲）
-    xTaskCreatePinnedToCore(DisplayTickTask, "lv_epdiy_tick", 16 * 1024, nullptr, 2, nullptr, 1);
 }
 
 /** LANDSCAPE 下直接写 4bpp FB（等同 epd_draw_pixel，避免每像素函数调用） */

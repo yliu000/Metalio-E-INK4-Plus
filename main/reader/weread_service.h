@@ -1,0 +1,97 @@
+#pragma once
+
+#include "weread_store.h"
+
+#include <string>
+#include <vector>
+
+namespace reader::weread {
+
+/** 访问微信读书服务时可能发生的错误类别。 */
+enum class Error {
+    kNone,
+    kCancelled,
+    kNetwork,
+    kSessionExpired,
+    kLoginRequired,
+    kProtocol,
+    kStorage,
+    kInvalidBook,
+    kUnavailable,
+};
+
+/** 二维码登录轮询的状态。 */
+enum class LoginPoll { kWaiting, kAuthenticated, kExpired, kFailed };
+
+/** 微信读书书架和下载流程使用的服务能力约定。 */
+class IWeReadService {
+public:
+    virtual ~IWeReadService() = default;
+
+    /** 请求新的扫码登录二维码；阻塞执行网络请求。 */
+    virtual bool BeginLogin(std::string& qr_url, Error& error) = 0;
+
+    /** 轮询扫码结果；成功后保存登录会话。 */
+    virtual LoginPoll PollLogin(Error& error) = 0;
+
+    /** 检查本地是否保存了有效登录会话。 */
+    virtual bool IsLoggedIn() const = 0;
+
+    /** 清除登录会话和书架缓存。 */
+    virtual bool Logout() = 0;
+
+    /** 从远端同步书架并更新本地缓存。 */
+    virtual bool SyncShelf(std::vector<RemoteBook>& out, Error& error) = 0;
+
+    /** 读取指定书籍的远端阅读进度。 */
+    virtual bool GetProgress(const std::string& book_id, RemoteProgress& out, Error& error) = 0;
+};
+
+/**
+ * 微信读书 Web API 客户端，并将登录会话及书架委托给 WeReadStore 持久化。
+ * 网络请求接口会阻塞，必须从后台 worker 任务调用；本地存储接口同步访问 SD 卡。
+ */
+class WeReadService final : public IWeReadService {
+public:
+    /** 获取扫码登录 UID 并生成二维码 URL。 */
+    bool BeginLogin(std::string& qr_url, Error& error) override;
+
+    /** 轮询登录 UID；登录完成后保存会话。 */
+    LoginPoll PollLogin(Error& error) override;
+
+    /** 从本地存储检查登录会话是否有效。 */
+    bool IsLoggedIn() const override;
+
+    /** 删除本地会话与书架缓存。 */
+    bool Logout() override;
+
+    /** 请求远端书架并写入本地缓存。 */
+    bool SyncShelf(std::vector<RemoteBook>& out, Error& error) override;
+
+    /** 请求指定书籍的远端阅读进度。 */
+    bool GetProgress(const std::string& book_id, RemoteProgress& out, Error& error) override;
+
+    /** 返回最近一次操作记录的错误类别。 */
+    Error LastError() const { return last_error_; }
+
+private:
+    /** 执行一个 HTTP 请求，必要时载入会话并统一设置请求头。 */
+    bool Request(const char* method, const std::string& path, const std::string& body,
+                 std::string& response, int& status, bool allow_unauthenticated = false);
+
+    /** 确保网络已连接；失败时设置 last_error_。 */
+    bool EnsureNetwork();
+
+    /** 使用刷新接口续期当前会话。 */
+    bool RenewSession();
+
+    /** 从响应 Set-Cookie 中更新本地会话字段，不输出凭据。 */
+    bool UpdateCookies(const std::string& set_cookie);
+
+    WeReadStore store_;
+    Session session_;
+    std::string login_uid_;
+    Error last_error_ = Error::kNone;
+};
+
+}  // namespace reader::weread

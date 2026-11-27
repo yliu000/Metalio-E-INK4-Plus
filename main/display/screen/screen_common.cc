@@ -412,6 +412,20 @@ EpdStatusBar ScreenCreateStatusBar(lv_obj_t* scr) {
     if (auto* disp = LvAdapterEpdiy::Instance()) {
         disp->BindStatusBar(out.status_label, out.notification_label, out.network_label,
                             out.battery_label, out.battery_pct_label, out.mute_label);
+        // 这六个标签由页面拥有，LVGL 删除页面时会一并释放它们。显示适配器跨页面存在，
+        // 会通过 BindStatusBar 保存的指针更新网络、电量和通知。切到微信读书登录页这类
+        // 没有公共状态栏的页面时，没有新绑定覆盖旧指针，后续刷新就可能访问已释放的标签。
+        //
+        // ScreenLoadReplace 先加载新页，再异步删除旧页。若新页有状态栏，旧栏收到
+        // LV_EVENT_DELETE 时适配器可能已绑定新栏，此时无条件解绑会让新栏停止更新。
+        // 因此在注册回调时把本栏的 status_label 地址存入 user_data，删除时只比较地址：
+        // 若当前绑定仍属于本栏，就清空适配器的六个引用，控件本身由 LVGL 继续销毁。
+        lv_obj_add_event_cb(out.bar, [](lv_event_t* event) {
+            auto* display = LvAdapterEpdiy::Instance();
+            if (display && display->GetBoundStatusBar().status_label == lv_event_get_user_data(event)) {
+                display->BindStatusBar(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            }
+        }, LV_EVENT_DELETE, out.status_label);
     }
 
     return out;

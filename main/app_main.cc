@@ -16,7 +16,12 @@
 #define TAG "eink4p_main"
 
 extern "C" void app_main(void) {
-    // SDK 调频配置会随屏幕刷新频繁打印，默认仅保留该模块的告警和错误。
+    // Keep normal runtime output concise while retaining WeRead diagnostics.
+    esp_log_level_set("*", ESP_LOG_WARN);
+    esp_log_level_set("WeRead", ESP_LOG_INFO);
+    esp_log_level_set("WeReadStore", ESP_LOG_INFO);
+    esp_log_level_set("WeReadTest", ESP_LOG_INFO);
+    esp_log_level_set("WR", ESP_LOG_INFO);  // CrossMux protocol/client tag.
     esp_log_level_set("pm", ESP_LOG_WARN);
     power_hw_log_sleep_reset();
     epd_board_metalio_eink4_plus_boot_release_holds();
