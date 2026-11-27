@@ -69,6 +69,7 @@ file(GLOB BOOK_SCREEN_SRCS
     "${CMAKE_CURRENT_SOURCE_DIR}/display/screen/book_screen/reader/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/display/screen/book_screen/settings/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/display/screen/book_screen/shelf/*.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/display/screen/book_screen/weread/*.cc"
 )
 
 file(GLOB CLOUD_SCREEN_SRCS

@@ -11,7 +11,7 @@
 #include "book_screen/book_nav.h"
 #include "book_screen/reader/book_reader_prefs.h"
 #include "book_screen/shelf/book_bookshelf.h"
-#include "book_screen/weread_status_screen.h"
+#include "book_screen/weread/weread_status_screen.h"
 
 #include <lvgl.h>
 #include <algorithm>

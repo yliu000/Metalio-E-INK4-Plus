@@ -1,7 +1,7 @@
 #include "weread_shelf_screen.h"
 
 #include "book_screen/book_screen.h"
-#include "book_screen/weread_login_screen.h"
+#include "book_screen/weread/weread_login_screen.h"
 #include "fontpack_lvgl.h"
 #include "haptic_feedback.h"
 #include "reader/weread_service.h"
