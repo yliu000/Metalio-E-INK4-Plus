@@ -26,9 +26,54 @@ constexpr const char* kHost = "https://weread.qq.com";
 constexpr const char* kReferer = "https://weread.qq.com/";
 constexpr const char* kAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/135.0 Safari/537.36";
 constexpr size_t kMaxJsonBytes = 2 * 1024 * 1024;
+constexpr size_t kMaxDownloadResponseBytes = 24 * 1024 * 1024;
+constexpr size_t kMaxImageBytes = 8 * 1024 * 1024;
 // WeRead can respond slowly on the device's Wi-Fi link. Bound the full request
 // while allowing a little more time than the previous 20-second socket timeout.
 constexpr int kRequestTimeoutMs = 30000;
+
+struct HttpsUrlParts { std::string host, path; };
+
+/** 只接受标准 HTTPS URL，不接受 userinfo、端口或控制字符。 */
+bool ParseHttpsUrl(const std::string& url, HttpsUrlParts& parts) {
+    constexpr std::string_view prefix = "https://";
+    if (!url.starts_with(prefix)) return false;
+    const auto host_start = prefix.size();
+    const auto path_start = url.find('/', host_start);
+    const auto host_end = path_start == std::string::npos ? url.size() : path_start;
+    if (host_end == host_start) return false;
+    parts.host = url.substr(host_start, host_end - host_start);
+    std::transform(parts.host.begin(), parts.host.end(), parts.host.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (parts.host.find_first_of("@:#?\\\\ \t\r\n") != std::string::npos) return false;
+    parts.path = path_start == std::string::npos ? "/" : url.substr(path_start);
+    return parts.path.find_first_of("\r\n") == std::string::npos;
+}
+
+/** 图片 URL 来自章节 HTML；仅放行 WeRead 与腾讯对象存储/CDN 主机。 */
+bool AllowedImageHost(const std::string& host) {
+    const auto suffix = [&](std::string_view value) {
+        return host.size() > value.size() && host.compare(host.size() - value.size(), value.size(), value) == 0;
+    };
+    return host == "weread.qq.com" || suffix(".weread.qq.com") || suffix(".myqcloud.com") ||
+           suffix(".gfp.tencent-cloud.com");
+}
+
+bool IsWereadHost(const std::string& host) {
+    constexpr std::string_view suffix = ".weread.qq.com";
+    return host == "weread.qq.com" ||
+           (host.size() > suffix.size() && host.compare(host.size() - suffix.size(), suffix.size(), suffix) == 0);
+}
+
+std::string ResolveRedirect(const std::string& current_url, const std::string& location) {
+    if (location.starts_with("https://")) return location;
+    if (location.starts_with("//")) return "https:" + location;
+    HttpsUrlParts current;
+    if (!ParseHttpsUrl(current_url, current) || location.empty()) return {};
+    if (location.front() == '/') return "https://" + current.host + location;
+    const auto slash = current.path.rfind('/');
+    return "https://" + current.host + current.path.substr(0, slash == std::string::npos ? 0 : slash + 1) + location;
+}
 
 /** Read a string field, returning empty when absent or not a string. */
 std::string JsonString(const cJSON* object, const char* key) {
@@ -187,7 +232,7 @@ bool WeReadService::UpdateCookies(const std::string& set_cookie) {
  */
 bool WeReadService::Request(const char* method, const std::string& path, const std::string& body,
                             std::string& response, int& status, bool allow_unauthenticated,
-                            const char* referer, const char* epub_path) {
+                            const char* referer, const char* epub_path, bool stream_response_to_file) {
     const int64_t started_us = esp_timer_get_time();
     response.clear();
     status = 0;
@@ -235,7 +280,16 @@ bool WeReadService::Request(const char* method, const std::string& path, const s
     UpdateCookies(http->GetResponseHeader("Set-Cookie"));
     const std::string content_type = http->GetResponseHeader("Content-Type");
     const size_t body_length = http->GetBodyLength();
-    if (!epub_path && body_length > kMaxJsonBytes) {
+    const bool stream_body = stream_response_to_file && status == 200 &&
+                             content_type.find("json") == std::string::npos;
+    if (stream_body && body_length > kMaxDownloadResponseBytes) {
+        http->Close();
+        last_error_ = Error::kUnavailable;
+        ESP_LOGW(TAG, "download response too large method=%s status=%d bytes=%u", method, status,
+                 static_cast<unsigned>(body_length));
+        return false;
+    }
+    if (!epub_path && !stream_response_to_file && body_length > kMaxJsonBytes) {
         http->Close();
         last_error_ = Error::kProtocol;
         ESP_LOGW(TAG, "HTTP response too large method=%s status=%d bytes=%u", method, status,
@@ -245,9 +299,18 @@ bool WeReadService::Request(const char* method, const std::string& path, const s
     response.reserve(std::min<size_t>(http->GetBodyLength(), kMaxJsonBytes));
     char chunk[1024];
     std::unique_ptr<FILE, decltype(&fclose)> epub(nullptr, fclose);
+    std::unique_ptr<FILE, decltype(&fclose)> streamed(nullptr, fclose);
+    if (stream_body) {
+        if (epub_path) streamed.reset(fopen(epub_path, "wb"));
+        if (!streamed) {
+            http->Close();
+            last_error_ = Error::kStorage;
+            return false;
+        }
+    }
     size_t received = 0;
-    while (response.size() < kMaxJsonBytes) {
-        const int got = http->Read(chunk, std::min(sizeof(chunk), kMaxJsonBytes - response.size()));
+    while (streamed || response.size() < kMaxJsonBytes) {
+        const int got = http->Read(chunk, sizeof(chunk));
         if (got < 0) {
             http->Close();
             last_error_ = Error::kNetwork;
@@ -256,8 +319,19 @@ bool WeReadService::Request(const char* method, const std::string& path, const s
         }
         if (got == 0) break;
         received += got;
-        if (!epub) response.append(chunk, got);
-        if (epub_path && !epub && status == 200 && response.compare(0, 4, "PK\003\004") == 0) {
+        if (streamed) {
+            if (received > kMaxDownloadResponseBytes ||
+                fwrite(chunk, 1, static_cast<size_t>(got), streamed.get()) != static_cast<size_t>(got)) {
+                http->Close();
+                streamed.reset();
+                remove(epub_path);
+                last_error_ = received > kMaxDownloadResponseBytes ? Error::kUnavailable : Error::kStorage;
+                return false;
+            }
+        } else if (!epub) {
+            response.append(chunk, got);
+        }
+        if (!stream_response_to_file && epub_path && !epub && status == 200 && response.compare(0, 4, "PK\003\004") == 0) {
             epub.reset(fopen(epub_path, "wb"));
             if (!epub || fwrite(response.data(), 1, response.size(), epub.get()) != response.size()) {
                 last_error_ = Error::kStorage;
@@ -274,11 +348,23 @@ bool WeReadService::Request(const char* method, const std::string& path, const s
         last_error_ = Error::kStorage;
         return false;
     }
+    if (streamed && fflush(streamed.get()) != 0) {
+        http->Close();
+        streamed.reset();
+        remove(epub_path);
+        last_error_ = Error::kStorage;
+        return false;
+    }
+    if (streamed && fclose(streamed.release()) != 0) {
+        remove(epub_path);
+        last_error_ = Error::kStorage;
+        return false;
+    }
     if (body_length && received != body_length && epub_path) {
         last_error_ = Error::kNetwork;
         return false;
     }
-    if (response.size() >= kMaxJsonBytes) {
+    if (!stream_response_to_file && response.size() >= kMaxJsonBytes) {
         last_error_ = Error::kProtocol;
         ESP_LOGW(TAG, "HTTP response reached size limit method=%s status=%d", method, status);
         return false;
@@ -297,6 +383,144 @@ bool WeReadService::Request(const char* method, const std::string& path, const s
              content_type.empty() ? "(missing)" : content_type.c_str(),
              static_cast<long long>((esp_timer_get_time() - started_us) / 1000));
     return true;
+}
+
+/**
+ * 下载一张章节图片到临时文件。WeRead 图片可能从 res.weread.qq.com 重定向到腾讯对象存储，
+ * 因此这里只允许 WeRead/Tencent CDN HTTPS 主机；Cookie 只发送给 weread.qq.com 子域。
+ */
+bool WeReadService::DownloadImage(const std::string& url, const char* referer, const char* output_path) {
+    if (!output_path || !*output_path) return false;
+    if (!session_.Valid() && (!store_.LoadSession(session_) || !session_.Valid())) {
+        last_error_ = Error::kLoginRequired;
+        return false;
+    }
+    HttpsUrlParts initial;
+    if (!ParseHttpsUrl(url, initial) || !AllowedImageHost(initial.host)) {
+        last_error_ = Error::kProtocol;
+        ESP_LOGW(TAG, "chapter image URL rejected: invalid or untrusted host");
+        return false;
+    }
+    PowerNeedHold network_hold(PowerNeed::OtaDownload);
+    std::string current_url = url;
+    const int64_t started_us = esp_timer_get_time();
+    for (int redirect = 0; redirect <= 4; ++redirect) {
+        HttpsUrlParts parts;
+        if (!ParseHttpsUrl(current_url, parts) || !AllowedImageHost(parts.host)) {
+            last_error_ = Error::kProtocol;
+            ESP_LOGW(TAG, "chapter image redirect rejected: untrusted host");
+            return false;
+        }
+        if (!EnsureNetwork()) return false;
+        auto* network = Board::GetInstance().GetNetwork();
+        auto http = network ? network->CreateHttp(0) : nullptr;
+        if (!http) {
+            last_error_ = Error::kNetwork;
+            return false;
+        }
+        http->SetTimeout(kRequestTimeoutMs);
+        http->SetRequestDeadline(esp_timer_get_time() + static_cast<int64_t>(kRequestTimeoutMs) * 1000);
+        api::ApplyCommonHeaders(http.get());
+        http->SetHeader("User-Agent", kAgent);
+        http->SetHeader("Referer", referer ? referer : kReferer);
+        http->SetHeader("Origin", kHost);
+        http->SetHeader("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
+        if (IsWereadHost(parts.host)) {
+            std::string cookie = "wr_vid=" + session_.vid + "; wr_skey=" + session_.skey;
+            if (!session_.rt.empty()) cookie += "; wr_rt=" + session_.rt;
+            http->SetHeader("Cookie", cookie);
+        }
+        http->SetKeepAlive(false);
+        if (!http->Open("GET", current_url)) {
+            last_error_ = Error::kNetwork;
+            ESP_LOGW(TAG, "chapter image HTTP open failed host=%s", parts.host.c_str());
+            return false;
+        }
+        const int status = http->GetStatusCode();
+        const auto location = http->GetResponseHeader("Location");
+        const auto old_session = session_;
+        UpdateCookies(http->GetResponseHeader("Set-Cookie"));
+        const bool cookies_changed = session_.vid != old_session.vid || session_.skey != old_session.skey ||
+                                     session_.rt != old_session.rt;
+        if (cookies_changed && session_.Valid() && !store_.SaveSession(session_)) {
+            http->Close();
+            last_error_ = Error::kStorage;
+            ESP_LOGW(TAG, "failed to persist session after chapter image response");
+            return false;
+        }
+        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+            http->Close();
+            if (redirect == 4 || location.empty()) {
+                last_error_ = Error::kNetwork;
+                ESP_LOGW(TAG, "chapter image redirect limit or missing Location host=%s", parts.host.c_str());
+                return false;
+            }
+            current_url = ResolveRedirect(current_url, location);
+            continue;
+        }
+        if (status != 200) {
+            http->Close();
+            last_error_ = status == 401 ? Error::kSessionExpired
+                                        : status == 403 ? Error::kUnavailable : Error::kNetwork;
+            ESP_LOGW(TAG, "chapter image request rejected host=%s status=%d", parts.host.c_str(), status);
+            return false;
+        }
+        const size_t body_length = http->GetBodyLength();
+        if (body_length > kMaxImageBytes) {
+            http->Close();
+            last_error_ = Error::kUnavailable;
+            ESP_LOGW(TAG, "chapter image too large host=%s bytes=%u", parts.host.c_str(),
+                     static_cast<unsigned>(body_length));
+            return false;
+        }
+        std::unique_ptr<FILE, decltype(&fclose)> file(fopen(output_path, "wb"), fclose);
+        if (!file) {
+            http->Close();
+            last_error_ = Error::kStorage;
+            return false;
+        }
+        char chunk[1024];
+        size_t received = 0;
+        bool write_ok = true;
+        while (received <= kMaxImageBytes) {
+            const int got = http->Read(chunk, sizeof(chunk));
+            if (got < 0) {
+                write_ok = false;
+                last_error_ = Error::kNetwork;
+                break;
+            }
+            if (got == 0) break;
+            received += static_cast<size_t>(got);
+            if (received > kMaxImageBytes || fwrite(chunk, 1, static_cast<size_t>(got), file.get()) !=
+                                                   static_cast<size_t>(got)) {
+                write_ok = false;
+                last_error_ = received > kMaxImageBytes ? Error::kUnavailable : Error::kStorage;
+                break;
+            }
+        }
+        http->Close();
+        if (fclose(file.release()) != 0) {
+            write_ok = false;
+            last_error_ = Error::kStorage;
+        }
+        if (body_length && received != body_length) {
+            write_ok = false;
+            last_error_ = Error::kNetwork;
+        }
+        if (!write_ok) {
+            remove(output_path);
+            ESP_LOGW(TAG, "chapter image body read failed host=%s status=%d bytes=%u", parts.host.c_str(), status,
+                     static_cast<unsigned>(received));
+            return false;
+        }
+        last_error_ = Error::kNone;
+        ESP_LOGI(TAG, "chapter image downloaded host=%s bytes=%u elapsed_ms=%lld", parts.host.c_str(),
+                 static_cast<unsigned>(received),
+                 static_cast<long long>((esp_timer_get_time() - started_us) / 1000));
+        return true;
+    }
+    last_error_ = Error::kNetwork;
+    return false;
 }
 
 /**
@@ -396,7 +620,7 @@ LoginPoll WeReadService::PollLogin(Error& error) {
         }
         cJSON_Delete(root);
         if (!logic_code.empty() && logic_code != "LOGIN_TIMEOUT") {
-            error = last_error_ = Error::kSessionExpired;
+            error = last_error_ = Error::kLoginQrExpired;
             ESP_LOGI(TAG, "login QR expired logic_code=%s", logic_code.c_str());
             return LoginPoll::kExpired;
         }

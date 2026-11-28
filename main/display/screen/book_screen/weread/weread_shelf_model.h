@@ -37,7 +37,7 @@ public:
 private:
     void OnProgressSaved() override;
     bool ApplyRemoteProgress(const reader::weread::RemoteProgress& progress);
-    static void OnDownloadProgress(int percent, void* context);
+    static void OnDownloadProgress(int preparation_percent, void* context);
     reader::weread::RemoteBook remote_;
     reader::book_screen::BookMetadata metadata_;
     std::shared_ptr<const reader::weread::ProgressContext> progress_context_;

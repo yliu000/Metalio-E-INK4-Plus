@@ -1370,12 +1370,9 @@ bool BookSession::SaveTxtIndex(const char* txt_path, size_t file_size, const std
 }
 
 void BookSession::ReportOpenProgress(int percent, const char* status) {
-    if (percent < 0) {
-        percent = 0;
-    }
-    if (percent > 100) {
-        percent = 100;
-    }
+    percent = std::clamp(percent, 0, 100);
+    const int open_range = open_progress_end_ - open_progress_start_;
+    percent = open_progress_start_ + percent * open_range / 100;
     // 节流：至少 +10% 或到 100，避免墨水屏刷新过密
     if (last_progress_pct_ >= 0 && percent < 100 && percent < last_progress_pct_ + 10) {
         return;
@@ -1384,6 +1381,17 @@ void BookSession::ReportOpenProgress(int percent, const char* status) {
     if (progress_fn_ != nullptr) {
         progress_fn_(percent, status, progress_user_);
     }
+}
+
+void BookSession::ReportPreparationProgress(int percent, const char* status) {
+    percent = std::clamp(percent, 0, 100);
+    const int open_range = open_progress_end_ - open_progress_start_;
+    percent = open_progress_start_ + percent * open_range / 100;
+    // 下载回调通常按章节上报，且只映射到准备流程的一小段区间。
+    // Open() 的 10% 节流会吞掉大部分章节更新；准备阶段用 2% 步进，控制刷新频率的同时让进度可见。
+    if (last_progress_pct_ >= 0 && percent < 100 && percent < last_progress_pct_ + 2) return;
+    last_progress_pct_ = percent;
+    if (progress_fn_ != nullptr) progress_fn_(percent, status, progress_user_);
 }
 
 BookSession::~BookSession() {

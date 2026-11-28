@@ -216,6 +216,7 @@ bool HtmlBlockParser::Append(char c) {
 }
 
 bool HtmlBlockParser::Text(char c) {
+    if (c != '\r' && c != '\n' && c != '\t' && c != ' ') ++text_chars_;
     if (c == '\r') return true;
     if (c == '\n' || c == '\t') c = ' ';
     if (c == ' ' && last_space_) return true;
@@ -243,6 +244,15 @@ bool HtmlBlockParser::Tag() {
     if (colon != std::string::npos) name.erase(0, colon + 1);
     const size_t last = tag_.find_last_not_of(" \t\r\n");
     const bool self_closing = last != std::string::npos && tag_[last] == '/';
+    ++tag_count_;
+    if (name == "body" && !closing) saw_body_ = true;
+    if (name == "body") in_body_ = !closing && !self_closing;
+    if (name == "img" || name == "image") ++image_tags_;
+    if (tag_count_ <= 32) {
+        if (!tag_summary_.empty()) tag_summary_ += ',';
+        tag_summary_ += closing ? "/" : "";
+        tag_summary_ += name.empty() ? "?" : name;
+    }
     if (name == "head") in_head_ = !closing && !self_closing;
     else if (name == "script") in_script_ = !closing && !self_closing;
     else if (name == "style") in_style_ = !closing && !self_closing;
@@ -256,7 +266,14 @@ bool HtmlBlockParser::Tag() {
             if (src.empty()) src = ReadAttrValue(begin, end, "xlink:href");
             if (src.empty()) src = ReadAttrValue(begin, end, "href");
             ContentBlock image; image.kind = ContentKind::kImage;
-            image.image_href = NormalizeZipPath(base_, DecodeHtmlEntities(src));
+            const auto decoded_src = DecodeHtmlEntities(src);
+            if (preserve_external_images_ &&
+                (decoded_src.starts_with("https://") || decoded_src.starts_with("http://") ||
+                 (!decoded_src.empty() && decoded_src.front() == '/'))) {
+                image.image_href = decoded_src;
+            } else {
+                image.image_href = NormalizeZipPath(base_, decoded_src);
+            }
             if (!image.image_href.empty()) {
                 if (!sink_(std::move(image))) return false;
                 ++source_block_; source_offset_ = 0;
@@ -310,7 +327,10 @@ bool HtmlBlockParser::Feed(const uint8_t* data, size_t size) {
             entity_.clear();
         }
         if (c == '<') { in_tag_ = true; continue; }
-        if (in_head_ || in_script_ || in_style_) continue;
+        if (in_head_ || in_script_ || in_style_) {
+            if (c != '\r' && c != '\n' && c != '\t' && c != ' ') ++ignored_text_chars_;
+            continue;
+        }
         if (c == '&') entity_ = "&";
         else if (!Text(c)) return false;
     }

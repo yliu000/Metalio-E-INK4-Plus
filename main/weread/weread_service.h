@@ -22,12 +22,14 @@ enum class Error {
     kNone,
     kCancelled,
     kNetwork,
+    kLoginQrExpired,
     kSessionExpired,
     kLoginRequired,
     kProtocol,
     kStorage,
     kInvalidBook,
     kUnavailable,
+    kUnsupportedContent,
 };
 
 /** 二维码登录轮询的状态。 */
@@ -53,6 +55,7 @@ public:
     /** 从远端同步书架并更新本地缓存。 */
     virtual bool SyncShelf(std::vector<RemoteBook>& out, Error& error) = 0;
 
+    /** 下载并安装 EPUB；可选回调报告本次下载阶段的 0..100%，只能由 worker 调用。 */
     virtual Error DownloadBook(const RemoteBook& book, void (*progress)(int, void*) = nullptr,
                                void* progress_user = nullptr) = 0;
 
@@ -92,7 +95,7 @@ public:
                         int chapter_index, uint32_t chapter_offset, int progress_percent,
                         uint32_t reading_seconds, const std::string& summary, Error& error) override;
 
-    /** worker 线程下载并校验 EPUB，成功后替换本地副本。 */
+    /** worker 线程下载并校验 EPUB，成功后替换本地副本；progress 回调范围为 0..100%。 */
     Error DownloadBook(const RemoteBook& book, void (*progress)(int, void*) = nullptr,
                        void* progress_user = nullptr) override;
 
@@ -103,7 +106,11 @@ private:
     /** 执行一个 HTTP 请求，必要时载入会话并统一设置请求头。 */
     bool Request(const char* method, const std::string& path, const std::string& body,
                  std::string& response, int& status, bool allow_unauthenticated = false,
-                 const char* referer = nullptr, const char* epub_path = nullptr);
+                 const char* referer = nullptr, const char* epub_path = nullptr,
+                 bool stream_response_to_file = false);
+
+    /** 下载微信读书章节图片；限制 HTTPS 主机并跟随受信任的 CDN 重定向。 */
+    bool DownloadImage(const std::string& url, const char* referer, const char* output_path);
 
     /** 确保网络已连接；失败时设置 last_error_。 */
     bool EnsureNetwork();

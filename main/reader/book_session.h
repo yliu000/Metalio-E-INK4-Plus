@@ -96,8 +96,13 @@ public:
         progress_fn_ = fn;
         progress_user_ = user;
     }
-    /** @brief 供内容源在打开前的下载/准备阶段复用同一进度 UI。 */
-    void ReportPreparationProgress(int percent, const char* status) { ReportOpenProgress(percent, status); }
+    /** @brief 将 Open() 内部 0..100% 映射到外层准备流程的指定区间；默认区间为 0..100%。 */
+    void SetOpenProgressRange(int start_percent, int end_percent) {
+        open_progress_start_ = std::clamp(start_percent, 0, 100);
+        open_progress_end_ = std::clamp(end_percent, open_progress_start_, 100);
+    }
+    /** @brief 供内容源在打开前的下载/准备阶段复用 UI；较细的节流保留章节级进度变化。 */
+    void ReportPreparationProgress(int percent, const char* status);
 
     bool Open(const BookInfo& info);
     #ifndef EBOOK_EMULATOR
@@ -418,6 +423,8 @@ private:
     OpenProgressFn progress_fn_ = nullptr;
     void* progress_user_ = nullptr;
     int last_progress_pct_ = -1;
+    int open_progress_start_ = 0;
+    int open_progress_end_ = 100;
     BookInfo info_{};
     std::string display_title_;
     std::string display_author_;

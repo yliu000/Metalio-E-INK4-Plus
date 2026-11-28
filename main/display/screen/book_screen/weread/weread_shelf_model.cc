@@ -1,4 +1,5 @@
 #include "weread_shelf_model.h"
+#include "weread_error_text.h"
 #include "reader/epub_document.h"
 #include "sd_access.h"
 #include <sys/stat.h>
@@ -21,6 +22,52 @@
 
 namespace reader::weread::ui {
 namespace {
+// Prepare() 的整体进度分段。BookSession::Open 的 0..100% 会映射到最后一段。
+constexpr int kPrepareCheckPercent = 2;
+constexpr int kPrepareCacheReadyPercent = 52;
+constexpr int kPrepareDownloadStartPercent = 12;
+constexpr int kPrepareDownloadEndPercent = 42;
+constexpr int kPrepareAfterDownloadPercent = 52;
+constexpr int kPrepareProgressContextPercent = 62;
+constexpr int kPrepareRemoteProgressPercent = 72;
+constexpr int kPrepareOpenStartPercent = 72;
+constexpr int kPrepareOpenEndPercent = 100;
+
+using ProgressCallback = void (*)(int, void*);
+
+/** 将子任务的局部进度映射到父任务区间，再转发给父级回调。 */
+struct ProgressCallbackAdapter {
+    int source_start;
+    int source_end;
+    int target_start;
+    int target_end;
+    ProgressCallback callback;
+    void* callback_context;
+};
+
+void MapChildProgress(int percent, void* context) {
+    const auto* adapter = static_cast<const ProgressCallbackAdapter*>(context);
+    if (!adapter || !adapter->callback || adapter->source_end <= adapter->source_start) return;
+    const int bounded = std::clamp(percent, adapter->source_start, adapter->source_end);
+    const int source_range = adapter->source_end - adapter->source_start;
+    const int target_range = adapter->target_end - adapter->target_start;
+    const int mapped = adapter->target_start +
+                       (bounded - adapter->source_start) * target_range / source_range;
+    adapter->callback(mapped, adapter->callback_context);
+}
+
+/** 在一个 Open() 调用期间临时把内部进度映射到外层准备流程的区间。 */
+class ScopedOpenProgressRange {
+public:
+    ScopedOpenProgressRange(reader::BookSession& session, int start, int end) : session_(session) {
+        session_.SetOpenProgressRange(start, end);
+    }
+    ~ScopedOpenProgressRange() { session_.SetOpenProgressRange(0, 100); }
+
+private:
+    reader::BookSession& session_;
+};
+
 struct PendingReadReport {
     std::string book_id;
     std::shared_ptr<const reader::weread::ProgressContext> context;
@@ -137,18 +184,6 @@ bool IsCancelled(void* context) {
     return cancelled && cancelled->load(std::memory_order_acquire);
 }
 
-const char* ErrorText(reader::weread::Error error) {
-    using reader::weread::Error;
-    switch (error) {
-        case Error::kNetwork: return "网络连接失败，请检查网络后返回重试";
-        case Error::kSessionExpired: return "登录已失效，请重新扫码";
-        case Error::kLoginRequired: return "尚未登录微信读书";
-        case Error::kStorage: return "SD 卡读写失败";
-        case Error::kProtocol: return "微信读书返回的数据无法识别";
-        default: return "微信读书请求失败，请返回后重试";
-    }
-}
-
 bool RemoteProgressIsNewer(const reader::weread::RemoteProgress& remote,
                            const reader::BookSession& local) {
     if (!remote.has_position) {
@@ -189,9 +224,10 @@ WeReadReaderModel::WeReadReaderModel(reader::weread::RemoteBook book) : remote_(
     metadata_.format = reader::BookFormat::kEpub;
 }
 
-void WeReadReaderModel::OnDownloadProgress(int percent, void* context) {
+void WeReadReaderModel::OnDownloadProgress(int preparation_percent, void* context) {
+    ESP_LOGI("WeRead", "download preparation progress=%d%%", preparation_percent);
     static_cast<WeReadReaderModel*>(context)->ReportPreparationProgress(
-        5 + percent * 65 / 100, "正在下载微信读书内容");
+        preparation_percent, "正在下载微信读书内容");
 }
 
 void WeReadReaderModel::OnProgressSaved() {
@@ -279,7 +315,7 @@ reader::book_screen::ModelResult WeReadReaderModel::Prepare(const reader::BookIn
     using ServiceError = reader::weread::Error;
     const auto path = WeReadStore{}.LocalEpubPath(remote_);
     metadata_.local_path = path;
-    ReportPreparationProgress(2, "正在检查本地 EPUB");
+    ReportPreparationProgress(kPrepareCheckPercent, "正在检查本地 EPUB");
     if (path.empty()) return {reader::book_screen::ModelResultCode::kFailed, "无效的书籍路径"};
     bool cached_epub_valid = false;
     {
@@ -295,103 +331,89 @@ reader::book_screen::ModelResult WeReadReaderModel::Prepare(const reader::BookIn
             return {reader::book_screen::ModelResultCode::kUnavailable, "无法检查本地书籍"};
         }
     }
-    if (cached_epub_valid) {
+    if (!cached_epub_valid) {
+        // DownloadBook 报告下载任务内部的 0..100%；此适配器将其映射到 reader Prepare 的下载区间。
+        // DownloadBook 是同步调用，因此适配器在当前栈上的生命周期覆盖整个回调过程。
+        ProgressCallbackAdapter download_progress{
+            0, 100, kPrepareDownloadStartPercent, kPrepareDownloadEndPercent,
+            &WeReadReaderModel::OnDownloadProgress, this};
+        WeReadService download_service;
+        const ServiceError error = download_service.DownloadBook(remote_, MapChildProgress, &download_progress);
+        if (error != ServiceError::kNone) {
+            ESP_LOGW("WeRead", "book download failed error=%d", static_cast<int>(error));
+            if (error == ServiceError::kUnsupportedContent)
+                return {reader::book_screen::ModelResultCode::kUnavailable,
+                        reader::weread::ui::WeReadErrorText(error)};
+            if (error == ServiceError::kUnavailable)
+                return {reader::book_screen::ModelResultCode::kUnavailable, "当前无法下载这本书"};
+            if (error == ServiceError::kCancelled)
+                return {reader::book_screen::ModelResultCode::kCancelled, "下载已中止"};
+            return {reader::book_screen::ModelResultCode::kFailed,
+                    reader::weread::ui::WeReadErrorText(error)};
+        }
+        ReportPreparationProgress(kPrepareAfterDownloadPercent, "EPUB 下载完成，正在准备阅读进度同步");
+    } else {
         ESP_LOGI("WeRead", "opening cached EPUB");
-        reader::BookInfo local = requested_info;
-        local.path = path;
-        local.format = reader::BookFormat::kEpub;
-        if (!Open(local)) {
-            ESP_LOGW("WeRead", "cached EPUB BookSession open failed error=%d",
-                     static_cast<int>(static_cast<reader::BookSession&>(*this).Error()));
-            return {reader::book_screen::ModelResultCode::kFailed, "本地 EPUB 打开失败"};
-        }
-        session_reading_seconds_start_ = ReadingSeconds();
-        progress_sync_session_id_ = next_report_session_id.fetch_add(1, std::memory_order_relaxed);
-        {
-            WeReadService context_service;
-            ServiceError context_error = ServiceError::kNone;
-            reader::weread::ProgressContext context;
-            if (context_service.LoadProgressContext(remote_.book_id, context, context_error))
-                progress_context_ = std::make_shared<reader::weread::ProgressContext>(std::move(context));
-            else {
-                progress_context_.reset();
-                ESP_LOGW("WeRead", "remote write-progress context unavailable error=%d",
-                         static_cast<int>(context_error));
-            }
-        }
-        // Do not hold an SD transaction while waiting for the remote progress API.
-        WeReadService service;
-        reader::weread::RemoteProgress progress;
-        ServiceError error = ServiceError::kNone;
-        if (service.GetProgress(remote_.book_id, progress, error) &&
-            RemoteProgressIsNewer(progress, *this)) {
-            ESP_LOGI("WeRead", "applying remote progress fraction=%.4f remote_chapter=%s remote_offset=%u remote_time=%llu local_time=%lld",
-                     progress.fraction, progress.chapter_uid.c_str(), static_cast<unsigned>(progress.chapter_offset),
-                     static_cast<unsigned long long>(progress.update_time),
-                     static_cast<long long>(SavedReadingPositionTime()));
-            ApplyRemoteProgress(progress);
-            ReportPreparationProgress(90, "正在同步阅读进度");
-        } else if (progress.has_position) {
-            ESP_LOGI("WeRead", "keeping local progress local_time=%lld remote_time=%llu",
-                     static_cast<long long>(SavedReadingPositionTime()),
-                     static_cast<unsigned long long>(progress.update_time));
-        } else if (error != Error::kNone) {
-            ESP_LOGW("WeRead", "remote progress unavailable error=%d", static_cast<int>(error));
-        }
-        return {};
+        ReportPreparationProgress(kPrepareCacheReadyPercent, "本地 EPUB 缓存有效，跳过下载");
     }
-    WeReadService service;
-    const ServiceError error = service.DownloadBook(remote_, OnDownloadProgress, this);
-    if (error == ServiceError::kNone) {
-        ReportPreparationProgress(75, "正在解析下载的 EPUB");
-        reader::BookInfo local = requested_info;
-        local.path = path;
-        local.format = reader::BookFormat::kEpub;
-        if (Open(local)) {
-            session_reading_seconds_start_ = ReadingSeconds();
-            progress_sync_session_id_ = next_report_session_id.fetch_add(1, std::memory_order_relaxed);
-            {
-                WeReadService context_service;
-                ServiceError context_error = ServiceError::kNone;
-                reader::weread::ProgressContext context;
-                if (context_service.LoadProgressContext(remote_.book_id, context, context_error))
-                    progress_context_ = std::make_shared<reader::weread::ProgressContext>(std::move(context));
-                else {
-                    progress_context_.reset();
-                    ESP_LOGW("WeRead", "remote write-progress context unavailable error=%d",
-                             static_cast<int>(context_error));
-                }
-            }
-            WeReadService progress_service;
-            reader::weread::RemoteProgress progress;
-            ServiceError progress_error = ServiceError::kNone;
-            if (progress_service.GetProgress(remote_.book_id, progress, progress_error) &&
-                RemoteProgressIsNewer(progress, *this)) {
-                ESP_LOGI("WeRead", "applying remote progress fraction=%.4f remote_chapter=%s remote_offset=%u remote_time=%llu local_time=%lld",
-                         progress.fraction, progress.chapter_uid.c_str(), static_cast<unsigned>(progress.chapter_offset),
-                         static_cast<unsigned long long>(progress.update_time),
-                         static_cast<long long>(SavedReadingPositionTime()));
-                ApplyRemoteProgress(progress);
-                ReportPreparationProgress(90, "正在同步阅读进度");
-            } else if (progress.has_position) {
-                ESP_LOGI("WeRead", "keeping local progress local_time=%lld remote_time=%llu",
-                         static_cast<long long>(SavedReadingPositionTime()),
-                         static_cast<unsigned long long>(progress.update_time));
-            } else if (progress_error != Error::kNone) {
-                ESP_LOGW("WeRead", "remote progress unavailable error=%d", static_cast<int>(progress_error));
-            }
-            return {};
+
+    // 先完成网络同步准备，再由 Open 负责最后一段 72..100% 的 EPUB 读取和本地位置恢复进度。
+    ReportPreparationProgress(kPrepareProgressContextPercent, "正在准备微信读书进度同步");
+    {
+        WeReadService context_service;
+        ServiceError context_error = ServiceError::kNone;
+        reader::weread::ProgressContext context;
+        if (context_service.LoadProgressContext(remote_.book_id, context, context_error))
+            progress_context_ = std::make_shared<reader::weread::ProgressContext>(std::move(context));
+        else {
+            progress_context_.reset();
+            ESP_LOGW("WeRead", "remote write-progress context unavailable error=%d",
+                     static_cast<int>(context_error));
         }
-        ESP_LOGW("WeRead", "downloaded EPUB BookSession open failed error=%d",
-                 static_cast<int>(static_cast<reader::BookSession&>(*this).Error()));
-        return {reader::book_screen::ModelResultCode::kFailed, "下载完成但 EPUB 无法打开"};
     }
-    ESP_LOGW("WeRead", "book download failed error=%d", static_cast<int>(error));
-    if (error == ServiceError::kUnavailable)
-        return {reader::book_screen::ModelResultCode::kUnavailable, "当前无法下载这本书"};
-    if (error == ServiceError::kCancelled)
-        return {reader::book_screen::ModelResultCode::kCancelled, "下载已中止"};
-    return {reader::book_screen::ModelResultCode::kFailed, ErrorText(error)};
+
+    // 提前读取远端位置；与本地时间戳的比较和位置应用要等 Open 恢复本地进度后再做。
+    ReportPreparationProgress(kPrepareRemoteProgressPercent, "正在读取微信读书远端进度");
+    WeReadService progress_service;
+    reader::weread::RemoteProgress progress;
+    ServiceError progress_error = ServiceError::kNone;
+    const bool remote_progress_loaded = progress_service.GetProgress(remote_.book_id, progress, progress_error);
+    if (!remote_progress_loaded && progress_error != Error::kNone)
+        ESP_LOGW("WeRead", "remote progress unavailable error=%d", static_cast<int>(progress_error));
+
+    // 缓存可用和刚完成下载的情况从这里汇合，统一打开 EPUB、恢复本地位置。
+    reader::BookInfo local = requested_info;
+    local.path = path;
+    local.format = reader::BookFormat::kEpub;
+    bool opened = false;
+    {
+        ScopedOpenProgressRange open_progress_range(*this, kPrepareOpenStartPercent,
+                                                    kPrepareOpenEndPercent);
+        opened = Open(local);
+    }
+    if (!opened) {
+        const auto session_error = static_cast<int>(static_cast<reader::BookSession&>(*this).Error());
+        ESP_LOGW("WeRead", "BookSession open failed cached=%d error=%d",
+                 cached_epub_valid ? 1 : 0, session_error);
+        return {reader::book_screen::ModelResultCode::kFailed,
+                cached_epub_valid ? "本地 EPUB 打开失败" : "下载完成但 EPUB 无法打开"};
+    }
+
+    session_reading_seconds_start_ = ReadingSeconds();
+    progress_sync_session_id_ = next_report_session_id.fetch_add(1, std::memory_order_relaxed);
+    if (remote_progress_loaded && RemoteProgressIsNewer(progress, *this)) {
+        ESP_LOGI("WeRead", "applying remote progress fraction=%.4f remote_chapter=%s remote_offset=%u remote_time=%llu local_time=%lld",
+                 progress.fraction, progress.chapter_uid.c_str(), static_cast<unsigned>(progress.chapter_offset),
+                 static_cast<unsigned long long>(progress.update_time),
+                 static_cast<long long>(SavedReadingPositionTime()));
+        ApplyRemoteProgress(progress);
+    } else if (progress.has_position) {
+        ESP_LOGI("WeRead", "keeping local progress local_time=%lld remote_time=%llu",
+                 static_cast<long long>(SavedReadingPositionTime()),
+                 static_cast<unsigned long long>(progress.update_time));
+    }
+    ReportPreparationProgress(100, "微信读书准备完成");
+    return {};
 }
 
 std::unique_ptr<reader::book_screen::IReaderModel> WeReadReaderModel::CreateReplacement() const {
@@ -453,8 +475,10 @@ reader::book_screen::ModelResult WeReadShelfModel::Load() {
     reader::weread::Error error = reader::weread::Error::kNone;
     if (!service_.SyncShelf(remote_books, error)) {
         if (error == reader::weread::Error::kSessionExpired || error == reader::weread::Error::kLoginRequired)
-            return {reader::book_screen::ModelResultCode::kAuthenticationRequired, ErrorText(error)};
-        return {reader::book_screen::ModelResultCode::kUnavailable, ErrorText(error)};
+            return {reader::book_screen::ModelResultCode::kAuthenticationRequired,
+                    reader::weread::ui::WeReadErrorText(error)};
+        return {reader::book_screen::ModelResultCode::kUnavailable,
+                reader::weread::ui::WeReadErrorText(error)};
     }
 
     std::vector<reader::book_screen::ShelfEntry> entries;

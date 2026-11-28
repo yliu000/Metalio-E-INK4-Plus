@@ -4,6 +4,7 @@
 #include "fontpack_lvgl.h"
 #include "haptic_feedback.h"
 #include "weread/weread_service.h"
+#include "weread_error_text.h"
 #include "screen_common.h"
 #include "ui_scale.h"
 #include "vk_key_handler.h"
@@ -292,17 +293,6 @@ namespace {
  * @return 静态错误提示字符串。
  * @note 由 PerformLoginFlow 在 weread_login FreeRTOS 任务中调用。
  */
-const char* ErrorText(reader::weread::Error error) {
-    using reader::weread::Error;
-    switch (error) {
-        case Error::kNetwork: return "网络连接失败，请检查网络后返回重试";
-        case Error::kSessionExpired: return "登录二维码已失效，请返回后重新进入";
-        case Error::kStorage: return "SD 卡读写失败";
-        case Error::kProtocol: return "微信读书返回的数据无法识别";
-        default: return "微信读书登录失败，请返回后重试";
-    }
-}
-
 /**
  * @brief 执行扫码登录流程，并通过异步消息通知 UI。
  * @param generation 登录页面代次；页面离开后该值会失效，任务停止继续轮询。
@@ -328,7 +318,8 @@ void PerformLoginFlow(uint32_t generation) {
             if (attempt != s_login_attempt.load(std::memory_order_acquire)) continue;
             ESP_LOGW(TAG, "login QR request failed generation=%u attempt=%u error=%d",
                      static_cast<unsigned>(generation), static_cast<unsigned>(attempt), static_cast<int>(error));
-            PostMessage(MakeMessage(generation, attempt, MessageKind::kStatus, ErrorText(error)));
+            PostMessage(MakeMessage(generation, attempt, MessageKind::kStatus,
+                                    reader::weread::ui::WeReadErrorText(error)));
             continue;
         }
         if (attempt != s_login_attempt.load(std::memory_order_acquire)) continue;
@@ -359,7 +350,8 @@ void PerformLoginFlow(uint32_t generation) {
                 ESP_LOGW(TAG, "login poll ended generation=%u attempt=%u result=%d error=%d polls=%u",
                          static_cast<unsigned>(generation), static_cast<unsigned>(attempt),
                          static_cast<int>(result), static_cast<int>(error), static_cast<unsigned>(poll_count));
-                PostMessage(MakeMessage(generation, attempt, MessageKind::kStatus, ErrorText(error)));
+                PostMessage(MakeMessage(generation, attempt, MessageKind::kStatus,
+                                        reader::weread::ui::WeReadErrorText(error)));
                 break;
             }
             ESP_LOGI(TAG, "login authenticated generation=%u attempt=%u polls=%u",

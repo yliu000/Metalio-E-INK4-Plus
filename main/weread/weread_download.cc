@@ -13,25 +13,32 @@
 #include <freertos/task.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <ctime>
+#include <functional>
 #include <mutex>
 #include <memory>
 #include <mbedtls/md.h>
 #include <strings.h>
 #include <string_view>
+#include <unordered_map>
 
 // 微信读书将章节内容拆成带签名的编码分片返回。本文件负责校验和解码分片、
 // 转换为本地 EPUB，并实现阅读进度上报。
 namespace reader::weread {
 namespace {
 using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
+// 下载回调使用下载任务自己的 0..100% 进度；章节传输最多报告到 90%，
+// 剩余部分用于 EPUB 打包、校验和原子安装。
+constexpr int kChapterTransferProgressEndPercent = 90;
 
 // 保存远端章节标识及顺序，用于生成 EPUB，也用于将本地阅读位置映射回微信读书。
 struct Chapter {
     std::string uid, title;
     uint32_t word_count = 0;
     uint32_t chapter_index = UINT32_MAX;
+    bool paid = false;
 };
 std::mutex download_mutex;
 
@@ -262,11 +269,15 @@ bool ReadToc(const cJSON *node, std::vector<Chapter> &chapters) {
         auto title = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(node, "title"));
         auto *words = cJSON_GetObjectItemCaseSensitive(node, "wordCount");
         auto *chapter_index = cJSON_GetObjectItemCaseSensitive(node, "chapterIdx");
+        auto *paid = cJSON_GetObjectItemCaseSensitive(node, "paid");
+        const bool is_paid = cJSON_IsTrue(paid) || (cJSON_IsNumber(paid) && paid->valueint != 0) ||
+                             (cJSON_IsString(paid) && paid->valuestring && std::atoi(paid->valuestring) != 0);
         chapters.push_back({uid, title ? title : uid,
                             cJSON_IsNumber(words) && words->valuedouble > 0
                                 ? static_cast<uint32_t>(words->valuedouble) : 0,
                             cJSON_IsNumber(chapter_index) && chapter_index->valuedouble >= 0
-                                ? static_cast<uint32_t>(chapter_index->valuedouble) : UINT32_MAX});
+                                ? static_cast<uint32_t>(chapter_index->valuedouble) : UINT32_MAX,
+                            is_paid});
     } else {
         for (auto key : {"data", "updated", "chapterInfos"}) {
             if (auto *child = cJSON_GetObjectItemCaseSensitive(node, key)) return ReadToc(child, chapters);
@@ -315,6 +326,42 @@ struct Archive {
                            static_cast<uint32_t>(position)});
         return true;
     }
+    /** 以两次顺序读取的方式归档磁盘文件，避免将大图片整体载入堆内存。 */
+    bool AddFile(const std::string& name, const char* path) {
+        if (!file || !path || name.size() > UINT16_MAX || entries.size() >= UINT16_MAX) return false;
+        std::unique_ptr<FILE, decltype(&fclose)> input(fopen(path, "rb"), fclose);
+        if (!input || fseek(input.get(), 0, SEEK_END) != 0) return false;
+        const long length = ftell(input.get());
+        if (length < 0 || static_cast<unsigned long>(length) > UINT32_MAX || fseek(input.get(), 0, SEEK_SET) != 0)
+            return false;
+        uLong crc = crc32(0, Z_NULL, 0);
+        unsigned char buffer[1024];
+        size_t remaining = static_cast<size_t>(length);
+        while (remaining) {
+            const size_t wanted = std::min(remaining, sizeof(buffer));
+            const size_t got = fread(buffer, 1, wanted, input.get());
+            if (got != wanted) return false;
+            crc = crc32(crc, buffer, static_cast<uInt>(got));
+            remaining -= got;
+        }
+        const long position = ftell(file);
+        if (position < 0 || static_cast<unsigned long>(position) > UINT32_MAX ||
+            fseek(input.get(), 0, SEEK_SET) != 0) return false;
+        const auto size = static_cast<uint32_t>(length);
+        if (!Put32(file, 0x04034b50) || !Put16(file, 20) || !Put16(file, 0) || !Put16(file, 0) ||
+            !Put16(file, 0) || !Put16(file, 0) || !Put32(file, crc) || !Put32(file, size) || !Put32(file, size) ||
+            !Put16(file, name.size()) || !Put16(file, 0) || fwrite(name.data(), 1, name.size(), file) != name.size())
+            return false;
+        remaining = size;
+        while (remaining) {
+            const size_t wanted = std::min(remaining, sizeof(buffer));
+            const size_t got = fread(buffer, 1, wanted, input.get());
+            if (got != wanted || fwrite(buffer, 1, got, file) != got) return false;
+            remaining -= got;
+        }
+        entries.push_back({name, static_cast<uint32_t>(crc), size, static_cast<uint32_t>(position)});
+        return true;
+    }
     /** 写入中央目录和结束记录，然后刷新并关闭文件。 */
     bool Close() {
         if (!file) return false;
@@ -341,9 +388,530 @@ struct Archive {
 };
 struct TempFile {
     std::string path;
+    TempFile() = default;
+    explicit TempFile(std::string value) : path(std::move(value)) {}
+    TempFile(const TempFile&) = delete;
+    TempFile& operator=(const TempFile&) = delete;
+    TempFile(TempFile&& other) noexcept : path(std::move(other.path)) { other.path.clear(); }
+    TempFile& operator=(TempFile&& other) noexcept {
+        if (this != &other) {
+            remove(path.c_str());
+            path = std::move(other.path);
+            other.path.clear();
+        }
+        return *this;
+    }
     /** 无论下载在哪条提前返回路径结束，都删除未完成的临时文件。 */
-    ~TempFile() { remove(path.c_str()); }
+    ~TempFile() { if (!path.empty()) remove(path.c_str()); }
 };
+
+struct ImageFormat { const char* extension; const char* media_type; };
+
+/** 依据文件头识别常见图片格式；不根据服务端 URL 或 Content-Type 猜测格式。 */
+bool DetectImageFormat(const char* path, ImageFormat& format) {
+    std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path, "rb"), fclose);
+    if (!file) return false;
+    unsigned char header[12]{};
+    const size_t size = fread(header, 1, sizeof(header), file.get());
+    static constexpr unsigned char png[] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+    if (size >= sizeof(png) && memcmp(header, png, sizeof(png)) == 0) {
+        format = {"png", "image/png"};
+        return true;
+    }
+    if (size >= 3 && header[0] == 0xff && header[1] == 0xd8 && header[2] == 0xff) {
+        format = {"jpg", "image/jpeg"};
+        return true;
+    }
+    if (size >= 6 && (memcmp(header, "GIF87a", 6) == 0 || memcmp(header, "GIF89a", 6) == 0)) {
+        format = {"gif", "image/gif"};
+        return true;
+    }
+    return false;
+}
+
+/** 验证分片头部的 MD5；校验对象是头部之后的编码载荷。 */
+bool ValidateShardFile(const char* path) {
+    std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path, "rb"), fclose);
+    if (!file || fseek(file.get(), 0, SEEK_END) != 0) return false;
+    const long length = ftell(file.get());
+    if (length <= 32 || fseek(file.get(), 0, SEEK_SET) != 0) return false;
+    char expected[33]{};
+    if (fread(expected, 1, 32, file.get()) != 32) return false;
+    for (int i = 0; i < 32; ++i)
+        if (!std::isxdigit(static_cast<unsigned char>(expected[i]))) return false;
+    md5_context_t md5;
+    uint8_t digest[16];
+    esp_rom_md5_init(&md5);
+    if (fseek(file.get(), 32, SEEK_SET) != 0) return false;
+    std::array<uint8_t, 1024> buffer{};
+    for (;;) {
+        const size_t got = fread(buffer.data(), 1, buffer.size(), file.get());
+        if (got) esp_rom_md5_update(&md5, buffer.data(), got);
+        if (got < buffer.size()) {
+            if (ferror(file.get())) return false;
+            break;
+        }
+    }
+    esp_rom_md5_final(digest, &md5);
+    for (size_t i = 0; i < sizeof(digest); ++i) {
+        char hex[3];
+        std::snprintf(hex, sizeof(hex), "%02x", digest[i]);
+        if (std::tolower(static_cast<unsigned char>(expected[i * 2])) != hex[0] ||
+            std::tolower(static_cast<unsigned char>(expected[i * 2 + 1])) != hex[1]) return false;
+    }
+    return true;
+}
+
+/** 将校验过的分片载荷追加到编码临时文件，并丢弃整段内容的首字符。 */
+bool AppendShardPayload(const char* shard_path, FILE* encoded, bool& skip_first) {
+    std::unique_ptr<FILE, decltype(&fclose)> input(fopen(shard_path, "rb"), fclose);
+    if (!input || fseek(input.get(), 32, SEEK_SET) != 0) return false;
+    std::array<uint8_t, 1024> buffer{};
+    for (;;) {
+        const size_t got = fread(buffer.data(), 1, buffer.size(), input.get());
+        if (got) {
+            size_t offset = 0;
+            if (skip_first) { skip_first = false; offset = 1; }
+            if (got > offset && fwrite(buffer.data() + offset, 1, got - offset, encoded) != got - offset) return false;
+        }
+        if (got < buffer.size()) return !ferror(input.get());
+    }
+}
+
+/** 反转 WeRead 对 Base64 文本执行的少量位置交换。 */
+bool ReverseShardSwaps(const char* encoded_path) {
+    std::unique_ptr<FILE, decltype(&fclose)> file(fopen(encoded_path, "r+b"), fclose);
+    if (!file || fseek(file.get(), 0, SEEK_END) != 0) return false;
+    const long signed_length = ftell(file.get());
+    if (signed_length < 4) return false;
+    const size_t length = static_cast<size_t>(signed_length);
+    const size_t tail_len = std::min<size_t>(4, (length + 9) / 10);
+    uint8_t tail[4]{};
+    if (fseek(file.get(), static_cast<long>(length - tail_len), SEEK_SET) != 0 ||
+        fread(tail, 1, tail_len, file.get()) != tail_len) return false;
+    std::string digits;
+    for (size_t i = tail_len; i > 0; --i) {
+        unsigned spread = 0;
+        for (unsigned bit = 0; bit < 8; ++bit)
+            spread |= ((tail[i - 1] >> bit) & 1U) << (2U * bit);
+        digits += std::to_string(spread);
+    }
+    const size_t modulus = length - tail_len - 2;
+    if (!modulus) return false;
+    const size_t step = std::to_string(modulus).size();
+    std::array<size_t, 10> swaps{};
+    size_t count = 0;
+    for (size_t i = 0; count < swaps.size() && i + step < digits.size(); i += step) {
+        swaps[count++] = std::strtoul(digits.substr(i, step).c_str(), nullptr, 10) % modulus;
+        if (count < swaps.size())
+            swaps[count++] = std::strtoul(digits.substr(i + 1, step).c_str(), nullptr, 10) % modulus;
+    }
+    if (!count || (count & 1U)) return false;
+    for (size_t pair = count; pair >= 2; pair -= 2) {
+        for (int delta = 1; delta >= 0; --delta) {
+            const size_t left = swaps[pair - 1] + static_cast<size_t>(delta);
+            const size_t right = swaps[pair - 2] + static_cast<size_t>(delta);
+            if (left >= length || right >= length) continue;
+            uint8_t a = 0, b = 0;
+            if (fseek(file.get(), static_cast<long>(left), SEEK_SET) != 0 || fread(&a, 1, 1, file.get()) != 1 ||
+                fseek(file.get(), static_cast<long>(right), SEEK_SET) != 0 || fread(&b, 1, 1, file.get()) != 1 ||
+                fseek(file.get(), static_cast<long>(left), SEEK_SET) != 0 || fwrite(&b, 1, 1, file.get()) != 1 ||
+                fseek(file.get(), static_cast<long>(right), SEEK_SET) != 0 || fwrite(&a, 1, 1, file.get()) != 1)
+                return false;
+        }
+        if (pair == 2) break;
+    }
+    return fflush(file.get()) == 0;
+}
+
+/** 流式解码 URL-safe Base64，将章节原始字节写入磁盘文件。 */
+bool DecodeBase64File(const char* encoded_path, const char* decoded_path) {
+    std::unique_ptr<FILE, decltype(&fclose)> input(fopen(encoded_path, "rb"), fclose);
+    std::unique_ptr<FILE, decltype(&fclose)> output(fopen(decoded_path, "wb"), fclose);
+    if (!input || !output) return false;
+    uint32_t accumulator = 0;
+    unsigned bits = 0;
+    size_t written = 0;
+    std::array<uint8_t, 1024> in{};
+    std::array<uint8_t, 768> out{};
+    size_t out_used = 0;
+    for (;;) {
+        const size_t got = fread(in.data(), 1, in.size(), input.get());
+        for (size_t i = 0; i < got; ++i) {
+            const unsigned char c = in[i];
+            unsigned value;
+            if (c >= 'A' && c <= 'Z') value = c - 'A';
+            else if (c >= 'a' && c <= 'z') value = c - 'a' + 26;
+            else if (c >= '0' && c <= '9') value = c - '0' + 52;
+            else if (c == '-' || c == '+') value = 62;
+            else if (c == '_' || c == '/') value = 63;
+            else if (c == '=' || std::isspace(c)) continue;
+            else return false;
+            accumulator = (accumulator << 6) | value;
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                out[out_used++] = static_cast<uint8_t>(accumulator >> bits);
+                ++written;
+                if (out_used == out.size()) {
+                    if (fwrite(out.data(), 1, out_used, output.get()) != out_used) return false;
+                    out_used = 0;
+                }
+            }
+        }
+        if (got < in.size()) {
+            if (ferror(input.get())) return false;
+            break;
+        }
+    }
+    if (bits == 6 || !written) return false;
+    return (!out_used || fwrite(out.data(), 1, out_used, output.get()) == out_used) && fflush(output.get()) == 0;
+}
+
+/** 校验、拼接并流式解码一个章节的多个签名分片。 */
+bool DecodeShardFiles(const std::vector<std::string>& shards, const char* encoded_path, const char* decoded_path) {
+    std::unique_ptr<FILE, decltype(&fclose)> encoded(fopen(encoded_path, "wb"), fclose);
+    if (!encoded || shards.empty()) return false;
+    bool skip_first = true;
+    for (const auto& path : shards) {
+        if (!ValidateShardFile(path.c_str()) || !AppendShardPayload(path.c_str(), encoded.get(), skip_first))
+            return false;
+    }
+    if (fclose(encoded.release()) != 0 || !ReverseShardSwaps(encoded_path) ||
+        !DecodeBase64File(encoded_path, decoded_path)) return false;
+    remove(encoded_path);
+    return true;
+}
+
+/** 拷贝磁盘文件；用于服务器直接返回完整 EPUB 的分支。 */
+bool CopyFile(const char* source, const char* destination) {
+    std::unique_ptr<FILE, decltype(&fclose)> input(fopen(source, "rb"), fclose);
+    std::unique_ptr<FILE, decltype(&fclose)> output(fopen(destination, "wb"), fclose);
+    if (!input || !output) return false;
+    std::array<uint8_t, 1024> buffer{};
+    for (;;) {
+        const size_t got = fread(buffer.data(), 1, buffer.size(), input.get());
+        if (got && fwrite(buffer.data(), 1, got, output.get()) != got) return false;
+        if (got < buffer.size()) return !ferror(input.get()) && fflush(output.get()) == 0;
+    }
+}
+
+bool FileStartsWith(const char* path, std::string_view prefix) {
+    std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path, "rb"), fclose);
+    if (!file) return false;
+    std::array<char, 8> bytes{};
+    return prefix.size() <= bytes.size() && fread(bytes.data(), 1, prefix.size(), file.get()) == prefix.size() &&
+           std::string_view(bytes.data(), prefix.size()) == prefix;
+}
+
+/** 只读取文件开头判断是否含有 HTML 标记，避免将解码后的整章载入内存。 */
+bool FileLooksLikeHtml(const char* path) {
+    std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path, "rb"), fclose);
+    if (!file) return false;
+    std::array<char, 512> head{};
+    const size_t got = fread(head.data(), 1, head.size(), file.get());
+    return std::find(head.begin(), head.begin() + got, '<') != head.begin() + got;
+}
+
+/** 读取临时章节文件大小，用于安全诊断日志，不读取文件正文。 */
+size_t FileSize(const char* path) {
+    std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path, "rb"), fclose);
+    if (!file || fseek(file.get(), 0, SEEK_END) != 0) return 0;
+    const long size = ftell(file.get());
+    return size < 0 ? 0 : static_cast<size_t>(size);
+}
+
+std::string HtmlAttribute(std::string_view tag, std::string_view wanted) {
+    size_t position = 0;
+    while (position < tag.size() && !std::isspace(static_cast<unsigned char>(tag[position]))) ++position;
+    while (position < tag.size()) {
+        while (position < tag.size() && (std::isspace(static_cast<unsigned char>(tag[position])) ||
+                                         tag[position] == '/')) ++position;
+        const size_t name_begin = position;
+        while (position < tag.size() && !std::isspace(static_cast<unsigned char>(tag[position])) &&
+               tag[position] != '=' && tag[position] != '/') ++position;
+        if (position == name_begin) break;
+        std::string name(tag.substr(name_begin, position - name_begin));
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        while (position < tag.size() && std::isspace(static_cast<unsigned char>(tag[position]))) ++position;
+        if (position == tag.size() || tag[position] != '=') continue;
+        ++position;
+        while (position < tag.size() && std::isspace(static_cast<unsigned char>(tag[position]))) ++position;
+        if (position == tag.size()) break;
+        const char quote = tag[position] == '"' || tag[position] == '\'' ? tag[position++] : 0;
+        const size_t value_begin = position;
+        if (quote) {
+            while (position < tag.size() && tag[position] != quote) ++position;
+        } else {
+            while (position < tag.size() && !std::isspace(static_cast<unsigned char>(tag[position])) &&
+                   tag[position] != '/') ++position;
+        }
+        const auto value = tag.substr(value_begin, position - value_begin);
+        if (quote && position < tag.size()) ++position;
+        if (name == wanted) return DecodeHtmlEntities(std::string(value));
+    }
+    return {};
+}
+
+/**
+ * 将解码后的 WeRead XHTML 清理成 EPUB XHTML。只保留常用语义标签及安全链接，
+ * 图片由 image_resolver 下载并改写成本地 EPUB 路径；正文按文件流处理。
+ */
+class ChapterXhtmlSanitizer {
+public:
+    using ImageResolver = std::function<bool(const std::string&, std::string&)>;
+    ChapterXhtmlSanitizer(FILE* input, FILE* output, std::string title, ImageResolver image_resolver)
+        : input_(input), output_(output), title_(std::move(title)), image_resolver_(std::move(image_resolver)) {}
+
+    bool Convert() {
+        if (!input_ || !output_ || !Write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                                           "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>") ||
+            !WriteXmlText(title_) || !Write("</title><link rel=\"stylesheet\" type=\"text/css\" "
+                                             "href=\"styles.css\"/></head><body>")) return false;
+        for (;;) {
+            const int next = fgetc(input_);
+            if (next == EOF) {
+                if (ferror(input_)) return false;
+                break;
+            }
+            const char c = static_cast<char>(next);
+            if (comment_) {
+                comment_tail_.push_back(c);
+                if (comment_tail_.size() > 3) comment_tail_.erase(0, comment_tail_.size() - 3);
+                if (comment_tail_ == "-->") { comment_ = false; comment_tail_.clear(); }
+                continue;
+            }
+            if (in_tag_) {
+                if (tag_.size() >= 8192) return false;
+                if (c == '>' && !quote_) {
+                    if (tag_ == "!--") { comment_ = true; in_tag_ = false; tag_.clear(); comment_tail_.clear(); }
+                    else {
+                        if (!ProcessTag()) return false;
+                        tag_.clear(); in_tag_ = false;
+                    }
+                } else {
+                    tag_.push_back(c);
+                    if (quote_ && c == quote_) quote_ = 0;
+                    else if (!quote_ && (c == '\'' || c == '"')) quote_ = c;
+                }
+                continue;
+            }
+            if (c == '<') { in_tag_ = true; tag_.clear(); quote_ = 0; continue; }
+            if (skip_depth_) continue;
+            if (!EntityChar(c)) return false;
+        }
+        if (in_tag_) return false;
+        if (!entity_.empty() && !FlushEntity()) return false;
+        while (!element_stack_.empty()) {
+            if (!Write("</" + element_stack_.back() + ">")) return false;
+            element_stack_.pop_back();
+        }
+        return Write("</body></html>") && fflush(output_) == 0 && (has_text_ || has_image_);
+    }
+
+private:
+    static bool Allowed(std::string_view name) {
+        static constexpr std::string_view tags[] = {
+            "p", "div", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre",
+            "strong", "b", "em", "i", "u", "s", "sub", "sup", "ruby", "rt", "rp", "ul", "ol",
+            "li", "dl", "dt", "dd", "table", "thead", "tbody", "tfoot", "tr", "td", "th", "a", "span", "img"};
+        return std::find(std::begin(tags), std::end(tags), name) != std::end(tags);
+    }
+    static bool Void(std::string_view name) { return name == "br" || name == "hr"; }
+    static bool SafeHref(std::string_view value) {
+        return value.starts_with("#") || value.starts_with("https://") || value.starts_with("http://") ||
+               value.starts_with("mailto:");
+    }
+    bool Write(std::string_view value) {
+        if (value.empty()) return true;
+        if (fwrite(value.data(), 1, value.size(), output_) != value.size()) return false;
+        return true;
+    }
+    bool WriteXmlText(std::string_view value) {
+        for (unsigned char c : value) {
+            if (c == '&') { if (!Write("&amp;")) return false; }
+            else if (c == '<') { if (!Write("&lt;")) return false; }
+            else if (c == '>') { if (!Write("&gt;")) return false; }
+            else if (c >= 32 || c == '\n' || c == '\t' || c == '\r') {
+                const char byte = static_cast<char>(c);
+                if (fwrite(&byte, 1, 1, output_) != 1) return false;
+            }
+        }
+        return true;
+    }
+    bool EntityChar(char c) {
+        if (!entity_.empty()) {
+            if (c == ';') {
+                entity_.push_back(c);
+                const auto decoded = DecodeHtmlEntities(entity_);
+                entity_.clear();
+                if (HasVisible(decoded)) has_text_ = true;
+                return WriteXmlText(decoded);
+            }
+            if (entity_.size() < 18 && c != '<' && c != '&' && !std::isspace(static_cast<unsigned char>(c))) {
+                entity_.push_back(c);
+                return true;
+            }
+            if (!FlushEntity()) return false;
+        }
+        if (c == '&') { entity_ = "&"; return true; }
+        if (static_cast<unsigned char>(c) >= 32 || c == '\n' || c == '\t' || c == '\r') {
+            if (!std::isspace(static_cast<unsigned char>(c))) has_text_ = true;
+            return WriteXmlText(std::string_view(&c, 1));
+        }
+        return true;
+    }
+    bool FlushEntity() {
+        const auto decoded = DecodeHtmlEntities(entity_);
+        entity_.clear();
+        if (HasVisible(decoded)) has_text_ = true;
+        return WriteXmlText(decoded);
+    }
+    bool HasVisible(std::string_view value) const {
+        return std::any_of(value.begin(), value.end(), [](unsigned char c) { return !std::isspace(c); });
+    }
+    bool ProcessTag() {
+        std::string_view raw(tag_);
+        size_t pos = 0;
+        while (pos < raw.size() && std::isspace(static_cast<unsigned char>(raw[pos]))) ++pos;
+        bool closing = pos < raw.size() && raw[pos] == '/';
+        if (closing) ++pos;
+        while (pos < raw.size() && std::isspace(static_cast<unsigned char>(raw[pos]))) ++pos;
+        const size_t begin = pos;
+        while (pos < raw.size() && (std::isalnum(static_cast<unsigned char>(raw[pos])) || raw[pos] == ':' ||
+                                    raw[pos] == '-' || raw[pos] == '_')) ++pos;
+        if (begin == pos) return true;
+        std::string name(raw.substr(begin, pos - begin));
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const auto colon = name.find(':');
+        if (colon != std::string::npos) name.erase(0, colon + 1);
+        const auto last = raw.find_last_not_of(" \t\r\n");
+        const bool self_closing = last != std::string_view::npos && raw[last] == '/';
+        if (skip_depth_) {
+            if (name == skip_name_) {
+                if (closing) --skip_depth_;
+                else if (!self_closing) ++skip_depth_;
+                if (!skip_depth_) skip_name_.clear();
+            }
+            return true;
+        }
+        if (!closing && (name == "head" || name == "script" || name == "style")) {
+            if (!self_closing) { skip_name_ = name; skip_depth_ = 1; }
+            return true;
+        }
+        if (name == "html" || name == "body" || name == "head" || name.empty()) return true;
+        if (!Allowed(name)) return true;
+        if (closing) {
+            auto found = std::find(element_stack_.rbegin(), element_stack_.rend(), name);
+            if (found == element_stack_.rend()) return true;
+            while (!element_stack_.empty()) {
+                const bool matching = element_stack_.back() == name;
+                if (!Write("</" + element_stack_.back() + ">")) return false;
+                element_stack_.pop_back();
+                if (matching) break;
+            }
+            return true;
+        }
+        if (name == "img") {
+            const auto src = HtmlAttribute(raw, "src");
+            const auto alt = HtmlAttribute(raw, "alt");
+            std::string local_href;
+            if (!src.empty() && image_resolver_ && image_resolver_(src, local_href)) {
+                has_image_ = true;
+                if (!Write("<img src=\"") || !WriteXmlAttr(local_href) || !Write("\"")) return false;
+                if (!alt.empty() && (!Write(" alt=\"") || !WriteXmlAttr(alt) || !Write("\""))) return false;
+                return Write("/>");
+            }
+            return alt.empty() || (HasVisible(alt) && (has_text_ = true, WriteXmlText(alt)));
+        }
+        if (!Write("<" + name)) return false;
+        if (name == "a") {
+            const auto href = HtmlAttribute(raw, "href");
+            if (!href.empty() && SafeHref(href) && (!Write(" href=\"") || !WriteXmlAttr(href) || !Write("\"")))
+                return false;
+        } else if (name == "td" || name == "th") {
+            for (const char* attr : {"colspan", "rowspan"}) {
+                const auto value = HtmlAttribute(raw, attr);
+                if (!value.empty() && NumericAttribute(value) &&
+                    (!Write(" ") || !Write(attr) || !Write("=\"") || !Write(value) || !Write("\""))) return false;
+            }
+        }
+        const bool empty = Void(name) || self_closing;
+        if (!Write(empty ? "/>" : ">")) return false;
+        if (!empty) element_stack_.push_back(name);
+        return true;
+    }
+    bool WriteXmlAttr(std::string_view value) {
+        for (unsigned char c : value) {
+            if (c == '&') { if (!Write("&amp;")) return false; }
+            else if (c == '"') { if (!Write("&quot;")) return false; }
+            else if (c == '<') { if (!Write("&lt;")) return false; }
+            else if (c >= 32 || c == '\t') {
+                const char byte = static_cast<char>(c);
+                if (fwrite(&byte, 1, 1, output_) != 1) return false;
+            }
+        }
+        return true;
+    }
+    static bool NumericAttribute(std::string_view value) {
+        if (value.empty() || value.size() > 2) return false;
+        return std::all_of(value.begin(), value.end(), [](unsigned char c) { return std::isdigit(c); });
+    }
+
+    FILE* input_ = nullptr;
+    FILE* output_ = nullptr;
+    std::string title_;
+    ImageResolver image_resolver_;
+    std::string tag_, entity_, skip_name_, comment_tail_;
+    std::vector<std::string> element_stack_;
+    char quote_ = 0;
+    unsigned skip_depth_ = 0;
+    bool in_tag_ = false, comment_ = false, has_text_ = false, has_image_ = false;
+};
+
+/** 将纯文本章节按换行流式转换成 XHTML 段落，不在堆上保存整章。 */
+bool PlainTextToXhtml(const char* source, const char* destination, const std::string& title) {
+    std::unique_ptr<FILE, decltype(&fclose)> input(fopen(source, "rb"), fclose);
+    std::unique_ptr<FILE, decltype(&fclose)> output(fopen(destination, "wb"), fclose);
+    if (!input || !output) return false;
+    const std::string prefix = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                               "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>" + Xml(title) +
+                               "</title><link rel=\"stylesheet\" type=\"text/css\" href=\"styles.css\"/>"
+                               "</head><body>";
+    if (fwrite(prefix.data(), 1, prefix.size(), output.get()) != prefix.size()) return false;
+    bool in_paragraph = false;
+    bool has_text = false;
+    std::array<unsigned char, 1024> buffer{};
+    for (;;) {
+        const size_t got = fread(buffer.data(), 1, buffer.size(), input.get());
+        for (size_t i = 0; i < got; ++i) {
+            const unsigned char c = buffer[i];
+            if (c == '\r') continue;
+            if (!in_paragraph) {
+                if (c == '\n') continue;
+                if (fwrite("<p>", 1, 3, output.get()) != 3) return false;
+                in_paragraph = true;
+            }
+            if (c == '\n') {
+                if (fwrite("</p>", 1, 4, output.get()) != 4) return false;
+                in_paragraph = false;
+            } else {
+                const auto escaped = Xml(std::string_view(reinterpret_cast<const char*>(&buffer[i]), 1));
+                if (!escaped.empty() && fwrite(escaped.data(), 1, escaped.size(), output.get()) != escaped.size())
+                    return false;
+                if (!std::isspace(c)) has_text = true;
+            }
+        }
+        if (got < buffer.size()) {
+            if (ferror(input.get())) return false;
+            break;
+        }
+    }
+    if (in_paragraph && fwrite("</p>", 1, 4, output.get()) != 4) return false;
+    return has_text && fwrite("</body></html>", 1, 14, output.get()) == 14 && fflush(output.get()) == 0;
+}
 } // namespace
 
 /**
@@ -543,6 +1111,17 @@ bool WeReadService::ReportProgress(const std::string& book_id, const ProgressCon
  * 必须在 worker 中执行。progress 是可选的粗略进度回调，供阅读器准备页面显示。
  */
 Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, void*), void* progress_user) try {
+    if (!SafeBookId(book.book_id)) {
+        ESP_LOGW("WeRead", "download rejected: invalid book id");
+        return Error::kInvalidBook;
+    }
+    // 公众号书籍使用 MP_WXS_* ID 和独立的文章列表/正文接口，不能走普通书籍
+    // chapterInfos + e_0/e_1/e_3 分片流程。明确返回不支持，避免误报成 EPUB 协议损坏。
+    if (book.book_id.starts_with("MP_WXS_")) {
+        ESP_LOGW("WeRead", "public-account download requires the MP article flow; unsupported book=%s",
+                 book.book_id.c_str());
+        return Error::kUnsupportedContent;
+    }
     std::unique_lock<std::mutex> lock(download_mutex, std::try_to_lock);
     if (!lock) {
         ESP_LOGW("WeRead", "download rejected: another download is active");
@@ -559,8 +1138,35 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
     // 统一处理多次下载请求中的 HTTP/API 错误。传入 raw 时，将完整 EPUB 响应直接写入
     // 临时文件；其他请求的响应保留在 response 中供后续解析。
     auto fetch = [&](const char *method, const std::string &path, const std::string &body,
-                     const char *referer = nullptr, const char *raw = nullptr) {
-        if (!Request(method, path, body, response, status, false, referer, raw)) return last_error_;
+                     const char *referer = nullptr, const char *raw = nullptr, bool stream = false) {
+        Error request_error = Error::kNetwork;
+        for (int attempt = 1; attempt <= 3; ++attempt) {
+            response.clear();
+            status = 0;
+            if (Request(method, path, body, response, status, false, referer, raw, stream)) {
+                request_error = Error::kNone;
+            } else {
+                request_error = last_error_;
+            }
+            if (request_error == Error::kNone && response.size() < 4096 && response.starts_with("{")) {
+                Json api_response(cJSON_Parse(response.c_str()), cJSON_Delete);
+                if (ApiErrorCode(api_response.get()) == -2012) request_error = Error::kSessionExpired;
+            }
+            if (request_error == Error::kNone && (status == 429 || status >= 500))
+                request_error = Error::kNetwork;
+            if (request_error == Error::kSessionExpired || status == 401) {
+                ESP_LOGW("WeRead", "download session expired path=%s attempt=%d; renewing", path.c_str(), attempt);
+                if (attempt < 3 && RenewSession()) continue;
+                return Error::kSessionExpired;
+            }
+            if (request_error == Error::kNetwork && attempt < 3) {
+                ESP_LOGW("WeRead", "download request retry path=%s attempt=%d", path.c_str(), attempt);
+                vTaskDelay(pdMS_TO_TICKS(250 * attempt));
+                continue;
+            }
+            break;
+        }
+        if (request_error != Error::kNone) return request_error;
         if (status == 401) return Error::kSessionExpired;
         if (status == 403) {
             ESP_LOGW("WeRead", "download request forbidden path=%s", path.c_str());
@@ -572,18 +1178,16 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
         }
         if (response.size() < 4096 && response.starts_with("{")) {
             Json json(cJSON_Parse(response.c_str()), cJSON_Delete);
-            for (auto key : {"errCode", "errcode"}) {
-                auto *code = cJSON_GetObjectItemCaseSensitive(json.get(), key);
-                if (cJSON_IsNumber(code) && code->valueint) {
-                    ESP_LOGW("WeRead", "download API error path=%s field=%s code=%d", path.c_str(), key,
-                             code->valueint);
-                    return code->valueint == -2012 ? Error::kSessionExpired : Error::kUnavailable;
-                }
+            const int api_error = ApiErrorCode(json.get());
+            if (api_error) {
+                ESP_LOGW("WeRead", "download API error path=%s code=%d", path.c_str(), api_error);
+                return api_error == -2012 ? Error::kSessionExpired : Error::kUnavailable;
             }
         }
         return Error::kNone;
     };
     ESP_LOGI("WeRead", "download started");
+    if (progress) progress(0, progress_user);
     // chapterInfos 同时决定生成的 EPUB spine 顺序，以及每个本地章节对应的远端 chapterUid。
     auto error = fetch("POST", "/web/book/chapterInfos", "{\"bookIds\":[\"" + book.book_id + "\"]}");
     if (error != Error::kNone) {
@@ -597,11 +1201,13 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
     }
 
     ESP_LOGI("WeRead", "download TOC chapters=%u", static_cast<unsigned>(chapters.size()));
-    if (progress) progress(5, progress_user);
     const auto bid = ReaderId(book.book_id);
     std::string token, manifest, spine, nav;
+    std::unordered_map<std::string, std::string> image_entries;
+    unsigned image_serial = 0;
     Archive archive;
     bool whole = false;
+    bool cover_added = false;
     for (size_t i = 0; i < chapters.size(); ++i) {
         if (sd_access::IsQuiescing()) return Error::kCancelled;
         const auto cid = ReaderId(chapters[i].uid);
@@ -627,16 +1233,21 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
                     token.npos)
                 return Error::kProtocol;
         }
-        auto shard = [&](const char *suffix, const char *raw = nullptr) {
+        auto shard = [&](const char *suffix, const char *raw = nullptr, bool stream = false) {
             auto body = ContentRequest(bid, cid, token);
             if (body.empty()) return Error::kProtocol;
-            return fetch("POST", std::string("/web/book/chapter/") + suffix, body, referer.c_str(), raw);
+            return fetch("POST", std::string("/web/book/chapter/") + suffix, body, referer.c_str(), raw, stream);
         };
         // 第一个响应为空时，可能表示微信读书已将完整 EPUB 直接写入 raw 指定的路径；
         // 否则响应内容是编码后的章节分片。
-        error = shard("e_0", i == 0 ? temp.path.c_str() : nullptr);
+        const auto shard_base = std::string(SD_PATH_WEREAD_BOOKS) + "/.chapter-" + book.book_id + "-" +
+                                std::to_string(i + 1);
+        TempFile e0_file{shard_base + "-e0.part"};
+        remove(e0_file.path.c_str());
+        error = shard("e_0", e0_file.path.c_str(), true);
         if (error != Error::kNone) return error;
-        if (i == 0 && response.empty()) {
+        if (i == 0 && response.empty() && FileStartsWith(e0_file.path.c_str(), "PK\003\004")) {
+            if (!CopyFile(e0_file.path.c_str(), temp.path.c_str())) return Error::kStorage;
             whole = true;
             break;
         }
@@ -651,26 +1262,45 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
             plain = true;
         }
         std::string content;
-        // 每个分片开头都带有其内容的 MD5。先校验再合并，避免截断的响应进入解码器。
-        for (auto part :
-             plain ? std::vector<const char *>{"t_0", "t_1"} : std::vector<const char *>{"e_0", "e_1", "e_3"}) {
-            if (strcmp(part, "e_0") != 0) {
+        TempFile decoded{shard_base + ".decoded.part"};
+        if (plain) {
+            // 纯文本接口使用小型 JSON 分片响应；校验后再解码。
+            for (const auto* part : {"t_0", "t_1"}) {
                 vTaskDelay(pdMS_TO_TICKS(150));
                 error = shard(part);
                 if (error != Error::kNone) return error;
+                if (response.size() <= 32 ||
+                    strncasecmp(response.c_str(), Digest(std::string_view(response).substr(32)).c_str(), 32) != 0)
+                    return Error::kProtocol;
+                content.append(response, 32);
             }
-            if (response.size() <= 32 ||
-                strncasecmp(response.c_str(), Digest(std::string_view(response).substr(32)).c_str(), 32) != 0)
+            if (!Decode(content)) return Error::kProtocol;
+            std::unique_ptr<FILE, decltype(&fclose)> decoded_file(fopen(decoded.path.c_str(), "wb"), fclose);
+            if (!decoded_file || fwrite(content.data(), 1, content.size(), decoded_file.get()) != content.size() ||
+                fflush(decoded_file.get()) != 0) return Error::kStorage;
+        } else {
+            std::vector<std::string> shard_paths{e0_file.path};
+            std::array<TempFile, 2> shard_files;
+            size_t shard_index = 0;
+            for (const auto* part : {"e_1", "e_3"}) {
+                vTaskDelay(pdMS_TO_TICKS(150));
+                auto& shard_file = shard_files[shard_index++];
+                shard_file.path = shard_base + (part[2] == '1' ? "-e1.part" : "-e3.part");
+                remove(shard_file.path.c_str());
+                error = shard(part, shard_file.path.c_str(), true);
+                if (error != Error::kNone) return error;
+                if (!response.empty()) return Error::kProtocol;
+                shard_paths.push_back(shard_file.path);
+            }
+            TempFile encoded{shard_base + ".encoded.part"};
+            if (!DecodeShardFiles(shard_paths, encoded.path.c_str(), decoded.path.c_str())) {
+                ESP_LOGW("WeRead", "chapter shard validation/decode failed chapter=%u", static_cast<unsigned>(i + 1));
                 return Error::kProtocol;
-            content.append(response, 32);
+            }
         }
-        if (!Decode(content)) return Error::kProtocol;
         // 某些书籍解码第一个响应后，得到的就是完整 EPUB。
-        if (i == 0 && content.starts_with("PK\003\004")) {
-            FILE *f = fopen(temp.path.c_str(), "wb");
-            if (!f) return Error::kStorage;
-            bool ok = fwrite(content.data(), 1, content.size(), f) == content.size();
-            if (fclose(f) != 0 || !ok) return Error::kStorage;
+        if (i == 0 && FileStartsWith(decoded.path.c_str(), "PK\003\004")) {
+            if (!CopyFile(decoded.path.c_str(), temp.path.c_str())) return Error::kStorage;
             whole = true;
             break;
         }
@@ -680,65 +1310,148 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
                     "META-INF/container.xml",
                     R"(<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>)"))
                 return Error::kStorage;
+            // 封面是可选资源。失败时继续下载正文，避免单个 CDN 图片故障阻断整本书。
+            if (!book.cover_url.empty()) {
+                TempFile cover_temp{std::string(SD_PATH_WEREAD_BOOKS) + "/.cover-" + book.book_id + ".part"};
+                remove(cover_temp.path.c_str());
+                std::string cover_url = book.cover_url;
+                if (cover_url.starts_with("//")) cover_url = "https:" + cover_url;
+                else if (cover_url.front() == '/') cover_url = "https://res.weread.qq.com" + cover_url;
+                bool cover_ok = false;
+                for (int attempt = 1; attempt <= 3 && !cover_ok; ++attempt) {
+                    cover_ok = DownloadImage(cover_url, referer.c_str(), cover_temp.path.c_str());
+                    if (!cover_ok && last_error_ == Error::kSessionExpired && attempt < 3) {
+                        if (!RenewSession()) break;
+                    } else if (!cover_ok && last_error_ == Error::kNetwork && attempt < 3) {
+                        vTaskDelay(pdMS_TO_TICKS(250 * attempt));
+                    } else if (!cover_ok) break;
+                }
+                if (cover_ok) {
+                    ImageFormat cover_format{};
+                    if (DetectImageFormat(cover_temp.path.c_str(), cover_format)) {
+                        const std::string cover_href = std::string("images/cover.") + cover_format.extension;
+                        if (!archive.AddFile(cover_href, cover_temp.path.c_str())) return Error::kStorage;
+                        manifest += "<item id=\"cover-image\" href=\"" + cover_href + "\" media-type=\"" +
+                                    cover_format.media_type + "\" properties=\"cover-image\"/>";
+                        cover_added = true;
+                        ESP_LOGI("WeRead", "book cover added format=%s", cover_format.extension);
+                    } else {
+                        ESP_LOGW("WeRead", "book cover ignored: unsupported image format");
+                    }
+                } else {
+                    ESP_LOGW("WeRead", "book cover unavailable error=%d; continue without cover",
+                             static_cast<int>(last_error_));
+                }
+            }
         }
         auto id = "c" + std::to_string(i + 1);
-        auto title = Xml(chapters[i].title);
-        std::string xhtml =
-            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>" + title + "</title></head><body>";
+        TempFile source_file{std::string(SD_PATH_WEREAD_BOOKS) + "/.chapter-source-" + book.book_id + "-" +
+                             std::to_string(i + 1) + ".part"};
+        TempFile xhtml_file{std::string(SD_PATH_WEREAD_BOOKS) + "/.chapter-xhtml-" + book.book_id + "-" +
+                            std::to_string(i + 1) + ".part"};
         if (plain) {
-            // 纯文本章节按原文换行拆分为 XHTML 段落。
-            size_t start = 0;
-            while (start < content.size()) {
-                const auto end = content.find('\n', start);
-                xhtml += "<p>" + Xml(std::string_view(content).substr(start, end - start)) + "</p>";
-                if (end == content.npos) break;
-                start = end + 1;
-            }
-        } else {
-            // 使用阅读器的 HTML 块解析器保留文本并剔除标记，再转义后写入 XHTML。
-            if (content.find('<') == content.npos) {
-                ESP_LOGW("WeRead", "decoded chapter has no HTML markup chapter=%u bytes=%u",
-                         static_cast<unsigned>(i + 1), static_cast<unsigned>(content.size()));
-                return Error::kUnavailable;
-            }
-            bool has_text = false;
-            HtmlBlockParser parser("", [&](ContentBlock &&block) {
-                if (block.kind == ContentKind::kText && !block.text.empty()) {
-                    has_text = true;
-                    if (!block.continuation) xhtml += "<p>";
-                    xhtml += Xml(block.text);
-                    if (!block.continues) xhtml += "</p>";
-                }
-                return true;
-            });
-            if (!parser.Feed(reinterpret_cast<const uint8_t *>(content.data()), content.size()) ||
-                !parser.Finish() || !has_text)
-            {
-                ESP_LOGW("WeRead", "chapter HTML parse failed chapter=%u bytes=%u text=%d",
-                         static_cast<unsigned>(i + 1), static_cast<unsigned>(content.size()), has_text ? 1 : 0);
-                return Error::kUnavailable;
-            }
+            std::unique_ptr<FILE, decltype(&fclose)> source(fopen(source_file.path.c_str(), "wb"), fclose);
+            if (!source || fwrite(content.data(), 1, content.size(), source.get()) != content.size() ||
+                fflush(source.get()) != 0) return Error::kStorage;
         }
-        xhtml += "</body></html>";
-        if (!archive.Add(id + ".xhtml", xhtml)) return Error::kStorage;
+        bool converted = false;
+        if (plain) {
+            converted = PlainTextToXhtml(source_file.path.c_str(), xhtml_file.path.c_str(), chapters[i].title);
+        } else if (!FileLooksLikeHtml(decoded.path.c_str())) {
+            ESP_LOGW("WeRead", "decoded chapter has no HTML markup chapter=%u bytes=%u",
+                     static_cast<unsigned>(i + 1), static_cast<unsigned>(FileSize(decoded.path.c_str())));
+        } else {
+            std::unique_ptr<FILE, decltype(&fclose)> source(fopen(decoded.path.c_str(), "rb"), fclose);
+            std::unique_ptr<FILE, decltype(&fclose)> output(fopen(xhtml_file.path.c_str(), "wb"), fclose);
+            Error image_error = Error::kNone;
+            auto resolve_image = [&](const std::string& raw_url, std::string& local_href) {
+                std::string image_url = raw_url;
+                if (image_url.starts_with("//")) image_url = "https:" + image_url;
+                else if (!image_url.empty() && image_url.front() == '/')
+                    image_url = "https://res.weread.qq.com" + image_url;
+                if (!image_url.starts_with("https://")) return false;
+                auto existing = image_entries.find(image_url);
+                if (existing != image_entries.end()) { local_href = existing->second; return true; }
+                const unsigned image_index = image_serial + 1;
+                TempFile image_temp{std::string(SD_PATH_WEREAD_BOOKS) + "/.image-" + book.book_id + "-" +
+                                    std::to_string(i + 1) + "-" + std::to_string(image_index) + ".part"};
+                remove(image_temp.path.c_str());
+                bool image_ok = false;
+                for (int attempt = 1; attempt <= 3 && !image_ok; ++attempt) {
+                    image_ok = DownloadImage(image_url, referer.c_str(), image_temp.path.c_str());
+                    if (!image_ok && last_error_ == Error::kSessionExpired && attempt < 3) {
+                        if (!RenewSession()) break;
+                    } else if (!image_ok && last_error_ == Error::kNetwork && attempt < 3) {
+                        vTaskDelay(pdMS_TO_TICKS(250 * attempt));
+                    } else if (!image_ok) break;
+                }
+                if (!image_ok) {
+                    image_error = last_error_;
+                    ESP_LOGW("WeRead", "chapter image omitted chapter=%u image=%u error=%d",
+                             static_cast<unsigned>(i + 1), image_index, static_cast<int>(last_error_));
+                    return false;
+                }
+                ImageFormat format{};
+                if (!DetectImageFormat(image_temp.path.c_str(), format)) {
+                    ESP_LOGW("WeRead", "chapter image omitted: unsupported format chapter=%u image=%u",
+                             static_cast<unsigned>(i + 1), image_index);
+                    return false;
+                }
+                local_href = "images/wr" + std::to_string(++image_serial) + "." + format.extension;
+                if (!archive.AddFile(local_href, image_temp.path.c_str())) {
+                    image_error = Error::kStorage;
+                    return false;
+                }
+                image_entries.emplace(image_url, local_href);
+                const auto image_id = "img" + std::to_string(image_serial);
+                manifest += "<item id=\"" + image_id + "\" href=\"" + local_href + "\" media-type=\"" +
+                            format.media_type + "\"/>";
+                return true;
+            };
+            if (source && output) {
+                ChapterXhtmlSanitizer sanitizer(source.get(), output.get(), chapters[i].title, resolve_image);
+                converted = sanitizer.Convert();
+            }
+            if (image_error == Error::kStorage) return Error::kStorage;
+        }
+        if (!converted) {
+            ESP_LOGW("WeRead", "chapter conversion failed chapter=%u paid=%d bytes=%u",
+                     static_cast<unsigned>(i + 1), chapters[i].paid ? 1 : 0,
+                     static_cast<unsigned>(plain ? content.size() : FileSize(decoded.path.c_str())));
+            return Error::kUnavailable;
+        }
+        if (!archive.AddFile(id + ".xhtml", xhtml_file.path.c_str())) return Error::kStorage;
+        auto title = Xml(chapters[i].title);
         manifest += "<item id=\"" + id + "\" href=\"" + id + ".xhtml\" media-type=\"application/xhtml+xml\"/>";
         spine += "<itemref idref=\"" + id + "\"/>";
         nav += "<li><a href=\"" + id + ".xhtml\">" + title + "</a></li>";
         ESP_LOGI("WeRead", "download chapter %u/%u", (unsigned)i + 1, (unsigned)chapters.size());
-        if (progress) progress(5 + static_cast<int>((i + 1) * 65 / chapters.size()), progress_user);
+        if (progress)
+            progress(static_cast<int>((i + 1) * kChapterTransferProgressEndPercent / chapters.size()),
+                     progress_user);
     }
     if (!whole) {
         // 所有章节文档写完后，再补齐 EPUB 包元数据。
         auto opf = "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" "
+                   "prefix=\"dcterms: http://purl.org/dc/terms/\" "
                    "unique-identifier=\"uid\"><metadata "
                    "xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"uid\">" +
                    book.book_id + "</dc:identifier><dc:title>" + Xml(book.title) + "</dc:title><dc:creator>" +
-                   Xml(book.author) + "</dc:creator><dc:language>zh</dc:language></metadata><manifest>" +
+                   Xml(book.author) + "</dc:creator><dc:language>zh</dc:language>" +
+                   "<meta property=\"dcterms:modified\">" + [&] { char timestamp[32];
+                       std::time_t now = std::time(nullptr); std::tm utc{}; gmtime_r(&now, &utc);
+                       std::strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", &utc);
+                       return std::string(timestamp); }() + "</meta>" +
+                   (cover_added ? "<meta name=\"cover\" content=\"cover-image\"/>" : "") +
+                   "</metadata><manifest>" +
                    manifest +
+                   "<item id=\"styles\" href=\"styles.css\" media-type=\"text/css\"/>" +
                    "<item id=\"nav\" properties=\"nav\" href=\"nav.xhtml\" "
                    "media-type=\"application/xhtml+xml\"/></manifest><spine>" +
                    spine + "</spine></package>";
         if (!archive.Add("book.opf", opf) ||
+            !archive.Add("styles.css", "body { line-height: 1.7; } p { text-indent: 2em; margin: 0 0 0.8em; } "
+                                       "img { max-width: 100%; height: auto; }") ||
             !archive.Add("nav.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\" "
                                       "xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>目录</title></"
                                       "head><body><nav epub:type=\"toc\"><ol>" +
@@ -753,6 +1466,7 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
     if (!store_.AtomicReplace(temp.path, destination)) return Error::kStorage;
     InvalidateBookLibraryCache();
     ESP_LOGI("WeRead", "download committed to local shelf");
+    if (progress) progress(100, progress_user);
     return Error::kNone;
 } catch (const std::bad_alloc &) {
     ESP_LOGW("WeRead", "not enough memory to download chapter");
