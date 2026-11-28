@@ -1368,7 +1368,7 @@ bool BookSession::SaveTxtIndex(const char* txt_path, size_t file_size, const std
     return true;
 }
 
-void BookSession::ReportOpenProgress(int percent) {
+void BookSession::ReportOpenProgress(int percent, const char* status) {
     if (percent < 0) {
         percent = 0;
     }
@@ -1381,7 +1381,7 @@ void BookSession::ReportOpenProgress(int percent) {
     }
     last_progress_pct_ = percent;
     if (progress_fn_ != nullptr) {
-        progress_fn_(percent, progress_user_);
+        progress_fn_(percent, status, progress_user_);
     }
 }
 
@@ -1558,9 +1558,10 @@ bool BookSession::Open(const BookInfo& info) {
 
 bool BookSession::OpenImpl(const BookInfo& info) {
     Close();
+    has_saved_reading_position_ = false;
     close_progress_queued_ = false;
     last_progress_pct_ = -1;
-    ReportOpenProgress(0);
+    ReportOpenProgress(0, "正在检查书籍文件");
     if (font_ == nullptr) {
         SetFont(DefaultFont());
     }
@@ -1594,7 +1595,7 @@ bool BookSession::OpenImpl(const BookInfo& info) {
         Close();
         return false;
     }
-    ReportOpenProgress(95);
+    ReportOpenProgress(95, "正在恢复阅读进度");
     struct stat bookmark_stat{};
     const bool have_bookmark_stat=stat(info.path.c_str(),&bookmark_stat)==0;
     if(have_bookmark_stat) { info_.file_size=bookmark_stat.st_size;info_.mtime=bookmark_stat.st_mtime; }
@@ -1607,6 +1608,7 @@ bool BookSession::OpenImpl(const BookInfo& info) {
     uint32_t prog_daily = 0;
     const bool has_prog =
         ReadProgressPos(prog_ch, prog_page, &prog_seconds, &prog_day_id, &prog_daily);
+    has_saved_reading_position_ = has_prog;
     // 尽早恢复时长，避免后续章加载失败走 Close 时把秒数写成 0
     reading_seconds_ = prog_seconds;
     reading_day_id_ = prog_day_id;
@@ -1643,7 +1645,7 @@ bool BookSession::OpenImpl(const BookInfo& info) {
                      page_index_ + 1, PageCount(), BookCurrentPage() + 1, BookPageCount());
         }
     }
-    ReportOpenProgress(100);
+    ReportOpenProgress(100, "书籍已打开");
     return true;
 }
 
@@ -2262,14 +2264,14 @@ bool BookSession::OpenTxt(const char* path, size_t known_size) {
 }
 
 bool BookSession::OpenEpub(const char* path) {
-    ReportOpenProgress(10);
+    ReportOpenProgress(10, "正在读取 EPUB 文件");
     epub_ = std::make_unique<EpubDocument>();
     if (!epub_->Open(path)) {
         error_ = epub_->Error();
         epub_.reset();
         return false;
     }
-    ReportOpenProgress(40);
+    ReportOpenProgress(40, "正在解析 EPUB 目录");
     if (!epub_->Title().empty()) {
         display_title_ = epub_->Title();
     }

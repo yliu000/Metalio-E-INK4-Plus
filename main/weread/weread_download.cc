@@ -3,7 +3,7 @@
 #include "epub_document.h"
 #include "sd_access.h"
 #include "sd_paths.h"
-#include "zip.h"
+#include <zlib.h>
 
 #include <cJSON.h>
 #include <esp_log.h>
@@ -181,20 +181,57 @@ bool ReadToc(const cJSON *node, std::vector<Chapter> &chapters) {
 }
 
 struct Archive {
-    zipFile file = nullptr;
+    struct Entry { std::string name; uint32_t crc; uint32_t size; uint32_t offset; };
+    FILE* file = nullptr;
+    std::vector<Entry> entries;
     ~Archive() {
-        if (file) zipClose(file, nullptr);
+        if (file) fclose(file);
     }
+    static bool Put16(FILE* out, uint16_t value) {
+        const unsigned char bytes[] = {static_cast<unsigned char>(value), static_cast<unsigned char>(value >> 8)};
+        return fwrite(bytes, 1, sizeof(bytes), out) == sizeof(bytes);
+    }
+    static bool Put32(FILE* out, uint32_t value) {
+        const unsigned char bytes[] = {static_cast<unsigned char>(value), static_cast<unsigned char>(value >> 8),
+                                       static_cast<unsigned char>(value >> 16), static_cast<unsigned char>(value >> 24)};
+        return fwrite(bytes, 1, sizeof(bytes), out) == sizeof(bytes);
+    }
+    bool Begin(const char* path) { file = fopen(path, "wb"); return file != nullptr; }
     bool Add(const std::string &name, const std::string &bytes) {
-        if (zipOpenNewFileInZip(file, name.c_str(), nullptr, nullptr, 0, nullptr, 0, nullptr, 0, 0) != ZIP_OK)
-            return false;
-        const bool ok = zipWriteInFileInZip(file, bytes.data(), bytes.size()) == ZIP_OK;
-        return zipCloseFileInZip(file) == ZIP_OK && ok;
+        if (!file || name.size() > UINT16_MAX || bytes.size() > UINT32_MAX || entries.size() >= UINT16_MAX) return false;
+        const long position = ftell(file);
+        if (position < 0 || static_cast<unsigned long>(position) > UINT32_MAX) return false;
+        const auto crc = crc32(0, reinterpret_cast<const Bytef*>(bytes.data()), static_cast<uInt>(bytes.size()));
+        if (!Put32(file, 0x04034b50) || !Put16(file, 20) || !Put16(file, 0) || !Put16(file, 0) ||
+            !Put16(file, 0) || !Put16(file, 0) || !Put32(file, crc) || !Put32(file, bytes.size()) ||
+            !Put32(file, bytes.size()) || !Put16(file, name.size()) || !Put16(file, 0) ||
+            fwrite(name.data(), 1, name.size(), file) != name.size() ||
+            fwrite(bytes.data(), 1, bytes.size(), file) != bytes.size()) return false;
+        entries.push_back({name, static_cast<uint32_t>(crc), static_cast<uint32_t>(bytes.size()),
+                           static_cast<uint32_t>(position)});
+        return true;
     }
     bool Close() {
-        auto f = file;
+        if (!file) return false;
+        const long central_start = ftell(file);
+        if (central_start < 0 || static_cast<unsigned long>(central_start) > UINT32_MAX) return false;
+        for (const auto& entry : entries) {
+            if (!Put32(file, 0x02014b50) || !Put16(file, 20) || !Put16(file, 20) || !Put16(file, 0) ||
+                !Put16(file, 0) || !Put16(file, 0) || !Put16(file, 0) || !Put32(file, entry.crc) ||
+                !Put32(file, entry.size) || !Put32(file, entry.size) || !Put16(file, entry.name.size()) ||
+                !Put16(file, 0) || !Put16(file, 0) || !Put16(file, 0) || !Put16(file, 0) ||
+                !Put32(file, 0) || !Put32(file, entry.offset) ||
+                fwrite(entry.name.data(), 1, entry.name.size(), file) != entry.name.size()) return false;
+        }
+        const long end = ftell(file);
+        if (end < central_start || static_cast<unsigned long>(end) > UINT32_MAX) return false;
+        const auto central_size = static_cast<uint32_t>(end - central_start);
+        const bool ok = Put32(file, 0x06054b50) && Put16(file, 0) && Put16(file, 0) &&
+                        Put16(file, entries.size()) && Put16(file, entries.size()) && Put32(file, central_size) &&
+                        Put32(file, central_start) && Put16(file, 0) && fflush(file) == 0;
+        const bool closed = fclose(file) == 0;
         file = nullptr;
-        return zipClose(f, nullptr) == ZIP_OK;
+        return ok && closed;
     }
 };
 struct TempFile {
@@ -205,7 +242,10 @@ struct TempFile {
 
 Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, void*), void* progress_user) try {
     std::unique_lock<std::mutex> lock(download_mutex, std::try_to_lock);
-    if (!lock) return Error::kUnavailable;
+    if (!lock) {
+        ESP_LOGW("WeRead", "download rejected: another download is active");
+        return Error::kUnavailable;
+    }
     sd_access::Transaction access;
     if (!access || !store_.EnsureStore()) return Error::kStorage;
     auto destination = store_.LocalEpubPath(book);
@@ -218,21 +258,33 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
                      const char *referer = nullptr, const char *raw = nullptr) {
         if (!Request(method, path, body, response, status, false, referer, raw)) return last_error_;
         if (status == 401) return Error::kSessionExpired;
-        if (status == 403) return Error::kUnavailable;
-        if (status != 200) return Error::kNetwork;
+        if (status == 403) {
+            ESP_LOGW("WeRead", "download request forbidden path=%s", path.c_str());
+            return Error::kUnavailable;
+        }
+        if (status != 200) {
+            ESP_LOGW("WeRead", "download request failed path=%s status=%d", path.c_str(), status);
+            return Error::kNetwork;
+        }
         if (response.size() < 4096 && response.starts_with("{")) {
             Json json(cJSON_Parse(response.c_str()), cJSON_Delete);
             for (auto key : {"errCode", "errcode"}) {
                 auto *code = cJSON_GetObjectItemCaseSensitive(json.get(), key);
-                if (cJSON_IsNumber(code) && code->valueint)
+                if (cJSON_IsNumber(code) && code->valueint) {
+                    ESP_LOGW("WeRead", "download API error path=%s field=%s code=%d", path.c_str(), key,
+                             code->valueint);
                     return code->valueint == -2012 ? Error::kSessionExpired : Error::kUnavailable;
+                }
             }
         }
         return Error::kNone;
     };
     ESP_LOGI("WeRead", "download started");
     auto error = fetch("POST", "/web/book/chapterInfos", "{\"bookIds\":[\"" + book.book_id + "\"]}");
-    if (error != Error::kNone) return error;
+    if (error != Error::kNone) {
+        ESP_LOGW("WeRead", "chapter list request failed error=%d", static_cast<int>(error));
+        return error;
+    }
     std::vector<Chapter> chapters;
     {
         Json toc(cJSON_Parse(response.c_str()), cJSON_Delete);
@@ -254,7 +306,11 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
             error = fetch("GET", path, {}, referer.c_str());
             if (error != Error::kNone) return error;
             auto key = response.find("\"psvts\"");
-            if (key == response.npos) return Error::kUnavailable;
+            if (key == response.npos) {
+                ESP_LOGW("WeRead", "reader page missing psvts token bytes=%u content_type=response",
+                         static_cast<unsigned>(response.size()));
+                return Error::kUnavailable;
+            }
             auto colon = response.find(':', key + 7);
             auto start = response.find('"', colon);
             if (start == response.npos) return Error::kProtocol;
@@ -280,7 +336,11 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
         bool plain = false;
         if (response.starts_with("{")) {
             Json json(cJSON_Parse(response.c_str()), cJSON_Delete);
-            if (!cJSON_GetObjectItemCaseSensitive(json.get(), "bookId")) return Error::kUnavailable;
+            if (!cJSON_GetObjectItemCaseSensitive(json.get(), "bookId")) {
+                ESP_LOGW("WeRead", "chapter shard returned unexpected JSON bytes=%u",
+                         static_cast<unsigned>(response.size()));
+                return Error::kUnavailable;
+            }
             plain = true;
         }
         std::string content;
@@ -306,8 +366,7 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
             break;
         }
         if (!archive.file) {
-            archive.file = zipOpen(temp.path.c_str(), APPEND_STATUS_CREATE);
-            if (!archive.file || !archive.Add("mimetype", "application/epub+zip") ||
+            if (!archive.Begin(temp.path.c_str()) || !archive.Add("mimetype", "application/epub+zip") ||
                 !archive.Add(
                     "META-INF/container.xml",
                     R"(<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>)"))
@@ -326,7 +385,11 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
                 start = end + 1;
             }
         } else {
-            if (content.find('<') == content.npos) return Error::kUnavailable;
+            if (content.find('<') == content.npos) {
+                ESP_LOGW("WeRead", "decoded chapter has no HTML markup chapter=%u bytes=%u",
+                         static_cast<unsigned>(i + 1), static_cast<unsigned>(content.size()));
+                return Error::kUnavailable;
+            }
             bool has_text = false;
             HtmlBlockParser parser("", [&](ContentBlock &&block) {
                 if (block.kind == ContentKind::kText && !block.text.empty()) {
@@ -339,7 +402,11 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
             });
             if (!parser.Feed(reinterpret_cast<const uint8_t *>(content.data()), content.size()) ||
                 !parser.Finish() || !has_text)
+            {
+                ESP_LOGW("WeRead", "chapter HTML parse failed chapter=%u bytes=%u text=%d",
+                         static_cast<unsigned>(i + 1), static_cast<unsigned>(content.size()), has_text ? 1 : 0);
                 return Error::kUnavailable;
+            }
         }
         xhtml += "</body></html>";
         if (!archive.Add(id + ".xhtml", xhtml)) return Error::kStorage;

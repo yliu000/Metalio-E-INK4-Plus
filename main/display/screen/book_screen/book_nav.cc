@@ -525,6 +525,7 @@ void ReleaseReaderSessionForLeave() {
     st.reader.title_label = nullptr;
     st.reader.open_bar = nullptr;
     st.reader.open_pct_lbl = nullptr;
+        st.reader.open_status_lbl = nullptr;
     st.reader.status_bar = nullptr;
     st.reader.status_overlay = nullptr;
     st.reader.status_label = nullptr;

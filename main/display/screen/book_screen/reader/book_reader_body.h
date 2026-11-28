@@ -13,7 +13,8 @@ namespace reader::book_screen { class IReaderModel; }
 // 源值对齐 397 book_screen；经 UiSx/UiSy 同比例到 470
 constexpr lv_coord_t kOpenBarW = UiSx(320);
 constexpr lv_coord_t kOpenBarH = UiSy(28);
-constexpr uint32_t kOpenWorkerStack = 16 * 1024;
+constexpr uint32_t kOpenWorkerStack = 32 * 1024;
+constexpr uint32_t kLayoutWorkerStack = 16 * 1024;
 constexpr uint32_t kPageImageWorkerStack = 16 * 1024;
 constexpr uint32_t kListCoverWorkerStack = 16 * 1024;
 // 阅读时长周期落盘：30–60s 中取 45s，掉电最多丢约半分钟

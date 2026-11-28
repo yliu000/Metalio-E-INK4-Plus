@@ -47,13 +47,15 @@ WeReadReaderModel::WeReadReaderModel(reader::weread::RemoteBook book) : remote_(
 }
 
 void WeReadReaderModel::OnDownloadProgress(int percent, void* context) {
-    static_cast<WeReadReaderModel*>(context)->ReportPreparationProgress(5 + percent * 65 / 100);
+    static_cast<WeReadReaderModel*>(context)->ReportPreparationProgress(
+        5 + percent * 65 / 100, "正在下载微信读书内容");
 }
 
 reader::book_screen::ModelResult WeReadReaderModel::Prepare(const reader::BookInfo& requested_info) {
     using ServiceError = reader::weread::Error;
     const auto path = WeReadStore{}.LocalEpubPath(remote_);
     metadata_.local_path = path;
+    ReportPreparationProgress(2, "正在检查本地 EPUB");
     if (path.empty()) return {reader::book_screen::ModelResultCode::kFailed, "无效的书籍路径"};
     bool cached_epub_valid = false;
     {
@@ -83,9 +85,10 @@ reader::book_screen::ModelResult WeReadReaderModel::Prepare(const reader::BookIn
         WeReadService service;
         reader::weread::RemoteProgress progress;
         ServiceError error = ServiceError::kNone;
-        if (service.GetProgress(remote_.book_id, progress, error) && progress.has_position) {
+        if (service.GetProgress(remote_.book_id, progress, error) && progress.has_position &&
+            !HasSavedReadingPosition()) {
             GoToReadingProgress(static_cast<int>(progress.fraction * 1000.0f));
-            ReportPreparationProgress(90);
+            ReportPreparationProgress(90, "正在同步阅读进度");
         } else if (error != Error::kNone) {
             ESP_LOGW("WeRead", "remote progress unavailable error=%d", static_cast<int>(error));
         }
@@ -94,7 +97,7 @@ reader::book_screen::ModelResult WeReadReaderModel::Prepare(const reader::BookIn
     WeReadService service;
     const ServiceError error = service.DownloadBook(remote_, OnDownloadProgress, this);
     if (error == ServiceError::kNone) {
-        ReportPreparationProgress(75);
+        ReportPreparationProgress(75, "正在解析下载的 EPUB");
         reader::BookInfo local = requested_info;
         local.path = path;
         local.format = reader::BookFormat::kEpub;
@@ -102,9 +105,10 @@ reader::book_screen::ModelResult WeReadReaderModel::Prepare(const reader::BookIn
             WeReadService progress_service;
             reader::weread::RemoteProgress progress;
             ServiceError progress_error = ServiceError::kNone;
-            if (progress_service.GetProgress(remote_.book_id, progress, progress_error) && progress.has_position) {
+            if (progress_service.GetProgress(remote_.book_id, progress, progress_error) &&
+                progress.has_position && !HasSavedReadingPosition()) {
                 GoToReadingProgress(static_cast<int>(progress.fraction * 1000.0f));
-                ReportPreparationProgress(90);
+                ReportPreparationProgress(90, "正在同步阅读进度");
             } else if (progress_error != Error::kNone) {
                 ESP_LOGW("WeRead", "remote progress unavailable error=%d", static_cast<int>(progress_error));
             }

@@ -169,7 +169,7 @@ void StartChapterPageWorker() {
     MarkLayoutHintBusy();
     auto* ctx = new LayoutWorkerArg{Book_Models().reader.session.get(), &st.reader.chapter_pages_token, token};
     BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
-        ChapterPageWorker, "book_cpages", kOpenWorkerStack, ctx, tskIDLE_PRIORITY + 1, nullptr, 0,
+        ChapterPageWorker, "book_cpages", kLayoutWorkerStack, ctx, tskIDLE_PRIORITY + 1, nullptr, 0,
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (created != pdPASS) {
         ESP_LOGE(TAG, "book_cpages task failed");
@@ -191,7 +191,7 @@ void StartLayoutWorker() {
     MarkLayoutHintBusy();
     auto* ctx = new LayoutWorkerArg{Book_Models().reader.session.get(), &st.reader.layout_token, token, st.reader.layout_anchor};
     BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
-        LayoutWorker, "book_layout", kOpenWorkerStack, ctx, tskIDLE_PRIORITY + 1, nullptr, 0,
+        LayoutWorker, "book_layout", kLayoutWorkerStack, ctx, tskIDLE_PRIORITY + 1, nullptr, 0,
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (created != pdPASS) {
         ESP_LOGE(TAG, "book_layout task failed");

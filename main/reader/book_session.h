@@ -91,13 +91,13 @@ public:
     lv_coord_t ParaGap() const { return para_gap_; }
 
     // 打开过程进度 0–100；可在非 LVGL 线程回调，调用方自行投递 UI。
-    using OpenProgressFn = void (*)(int percent, void* user);
+    using OpenProgressFn = void (*)(int percent, const char* status, void* user);
     void SetOpenProgress(OpenProgressFn fn, void* user) {
         progress_fn_ = fn;
         progress_user_ = user;
     }
     /** @brief 供内容源在打开前的下载/准备阶段复用同一进度 UI。 */
-    void ReportPreparationProgress(int percent) { ReportOpenProgress(percent); }
+    void ReportPreparationProgress(int percent, const char* status) { ReportOpenProgress(percent, status); }
 
     bool Open(const BookInfo& info);
     #ifndef EBOOK_EMULATOR
@@ -112,6 +112,8 @@ public:
     BookReadError Error() const { return error_; }
 
     const BookInfo& Info() const { return info_; }
+    /** True when Open restored a chapter/page position from this book's local bookmark. */
+    bool HasSavedReadingPosition() const { return has_saved_reading_position_; }
     const std::string& Title() const { return display_title_; }
     const std::string& Author() const { return display_author_; }
 
@@ -375,7 +377,7 @@ private:
     void EnsureDailyBucket();
     void AddReadingSecondsSaturated(uint32_t delta_sec);
     void AddDailySecondsSaturated(uint32_t delta_sec);
-    void ReportOpenProgress(int percent);
+    void ReportOpenProgress(int percent, const char* status = nullptr);
     void ClearToc();
     void FinalizeTocPages();
     int PageIndexForLine(uint32_t line) const;
@@ -503,6 +505,7 @@ private:
 
     // 终身累计阅读秒；仅 Close/Open 边界重置内存，Open 后从 .pos 恢复
     uint32_t reading_seconds_ = 0;
+    bool has_saved_reading_position_ = false;
     // 单书当日秒 + 对应本地日戳（YYYYMMDD；0=未知/未对时）
     uint32_t daily_seconds_ = 0;
     uint32_t reading_day_id_ = 0;

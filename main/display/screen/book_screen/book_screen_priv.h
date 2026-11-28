@@ -123,6 +123,7 @@ struct ReaderUiState {
     lv_obj_t* title_label = nullptr;
     lv_obj_t* open_bar = nullptr;
     lv_obj_t* open_pct_lbl = nullptr;
+    lv_obj_t* open_status_lbl = nullptr;
 
     // 阅读浮层状态机（均不另开 screen）：
     // kSettings → 顶部悬浮设置卡片（盖在正文上）；kToc → 目录整页

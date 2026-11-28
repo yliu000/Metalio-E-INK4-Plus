@@ -46,6 +46,7 @@
 struct OpenProgressMsg {
     uint32_t token = 0;
     int percent = 0;
+    char status[80]{};
 };
 
 struct OpenDoneMsg {
@@ -79,7 +80,7 @@ void BookDrainPendingOpenDone() {
     }
 }
 
-void ShowOpenProgress(int percent) {
+void ShowOpenProgress(int percent, const char* status) {
     auto& st = Book_State();
     if (st.reader.content == nullptr) {
         return;
@@ -92,11 +93,13 @@ void ShowOpenProgress(int percent) {
     }
 
     const bool need_build = st.reader.open_bar == nullptr || !lv_obj_is_valid(st.reader.open_bar) ||
-                            st.reader.open_pct_lbl == nullptr || !lv_obj_is_valid(st.reader.open_pct_lbl);
+                            st.reader.open_pct_lbl == nullptr || !lv_obj_is_valid(st.reader.open_pct_lbl) ||
+                            st.reader.open_status_lbl == nullptr || !lv_obj_is_valid(st.reader.open_status_lbl);
 
     if (need_build) {
         st.reader.open_bar = nullptr;
         st.reader.open_pct_lbl = nullptr;
+        st.reader.open_status_lbl = nullptr;
         lv_obj_clean(st.reader.content);
         // 打开进度 UI 用书库边距；避免阅读页边距档位导致 Book_ContentWidth 溢出
         ApplyOverlayListContentPads(0);
@@ -146,12 +149,23 @@ void ShowOpenProgress(int percent) {
         lv_obj_set_style_text_align(pct, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_clear_flag(pct, LV_OBJ_FLAG_CLICKABLE);
         st.reader.open_pct_lbl = pct;
+
+        lv_obj_t* status = lv_label_create(panel);
+        lv_obj_set_width(status, Book_ContentWidth() - 16);
+        lv_label_set_long_mode(status, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_font(status, Book_ListFont(), 0);
+        lv_obj_set_style_text_color(status, lv_color_black(), 0);
+        lv_obj_set_style_text_align(status, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_clear_flag(status, LV_OBJ_FLAG_CLICKABLE);
+        st.reader.open_status_lbl = status;
     }
 
     lv_bar_set_value(st.reader.open_bar, percent, LV_ANIM_OFF);
-    char buf[16];
-    std::snprintf(buf, sizeof(buf), "%d%%", percent);
-    lv_label_set_text(st.reader.open_pct_lbl, buf);
+    char percent_text[8];
+    std::snprintf(percent_text, sizeof(percent_text), "%d%%", percent);
+    lv_label_set_text(st.reader.open_pct_lbl, percent_text);
+    lv_label_set_text(st.reader.open_status_lbl,
+                      status && status[0] ? status : "正在打开书籍");
 }
 
 static void AsyncOpenProgress(void* user_data) {
@@ -159,15 +173,16 @@ static void AsyncOpenProgress(void* user_data) {
     auto& st = Book_State();
     if (msg->token == st.reader.open_token.load() && st.reader.opening.load() && !st.reader.standby_paused &&
         st.reader.content != nullptr) {
-        ShowOpenProgress(msg->percent);
+        ShowOpenProgress(msg->percent, msg->status);
     }
     delete msg;
 }
 
-static void OnOpenProgress(int percent, void* user) {
+static void OnOpenProgress(int percent, const char* status, void* user) {
     auto* msg = new OpenProgressMsg{};
     msg->token = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(user));
     msg->percent = percent;
+    if (status) std::snprintf(msg->status, sizeof(msg->status), "%s", status);
     if (!ScreenLvAsync(AsyncOpenProgress, msg)) {
         delete msg;
     }
@@ -301,7 +316,7 @@ void StartOpenWorker(const reader::BookInfo& info) {
     st.reader.opening.store(true);
     st.reader.deferred_cleanup = false;
     st.reader.opening_format = info.format;
-    ShowOpenProgress(0);
+    ShowOpenProgress(0, "准备打开书籍");
 
     auto* ctx = new OpenWorkerArg{};
     ctx->token = token;
