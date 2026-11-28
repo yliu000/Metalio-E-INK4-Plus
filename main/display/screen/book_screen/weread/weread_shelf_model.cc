@@ -14,9 +14,124 @@
 #include <freertos/task.h>
 #include <new>
 #include <esp_log.h>
+#include <algorithm>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace reader::weread::ui {
 namespace {
+struct PendingReadReport {
+    std::string book_id;
+    std::shared_ptr<const reader::weread::ProgressContext> context;
+    int chapter_index = 0;
+    int page_index = 0;
+    int page_count = 1;
+    uint32_t chapter_offset = 0;
+    uint32_t session_id = 0;
+    int progress_percent = 0;
+    uint32_t reading_seconds = 0;
+    std::string summary;
+};
+std::mutex report_mutex;
+std::optional<PendingReadReport> pending_report;
+bool report_worker_alive = false;
+std::unordered_map<std::string, uint32_t> reported_reading_seconds;
+std::unordered_set<uint32_t> progress_verification_attempted;
+std::atomic<uint32_t> next_report_session_id{1};
+
+void ReadReportWorker(void*) {
+    ESP_LOGI("WeRead", "progress worker started");
+    for (;;) {
+        std::optional<PendingReadReport> report;
+        {
+            std::lock_guard<std::mutex> lock(report_mutex);
+            report.swap(pending_report);
+            if (!report) {
+                report_worker_alive = false;
+                break;
+            }
+        }
+        reader::weread::WeReadService service;
+        reader::weread::Error error = reader::weread::Error::kNone;
+        uint32_t delta_seconds = report->reading_seconds;
+        {
+            std::lock_guard<std::mutex> lock(report_mutex);
+            const auto key = report->book_id + "#" + std::to_string(report->session_id);
+            auto& last = reported_reading_seconds[key];
+            delta_seconds = report->reading_seconds >= last ? report->reading_seconds - last : 0;
+        }
+        if (!service.ReportProgress(report->book_id, *report->context, report->chapter_index,
+                                    report->chapter_offset,
+                                    report->progress_percent, delta_seconds, report->summary, error)) {
+            ESP_LOGW("WeRead", "progress upload failed book=%s chapter=%d progress=%d offset=%u rt=%u error=%d",
+                     report->book_id.c_str(), report->chapter_index, report->progress_percent,
+                     static_cast<unsigned>(report->chapter_offset), static_cast<unsigned>(delta_seconds),
+                     static_cast<int>(error));
+        } else {
+            {
+                std::lock_guard<std::mutex> lock(report_mutex);
+                reported_reading_seconds[report->book_id + "#" + std::to_string(report->session_id)] =
+                    report->reading_seconds;
+            }
+            ESP_LOGI("WeRead", "progress upload complete book=%s chapter=%d progress=%d offset=%u rt=%u",
+                     report->book_id.c_str(), report->chapter_index, report->progress_percent,
+                     static_cast<unsigned>(report->chapter_offset), static_cast<unsigned>(delta_seconds));
+            bool verify_remote = false;
+            {
+                std::lock_guard<std::mutex> lock(report_mutex);
+                verify_remote = progress_verification_attempted.insert(report->session_id).second;
+            }
+            if (verify_remote) {
+                // One read-back per reader session distinguishes HTTP success
+                // from a progress position actually visible to other clients.
+                vTaskDelay(pdMS_TO_TICKS(800));
+                reader::weread::RemoteProgress remote;
+                reader::weread::Error verify_error = reader::weread::Error::kNone;
+                if (service.GetProgress(report->book_id, remote, verify_error)) {
+                    const bool same_chapter = !remote.chapter_uid.empty() &&
+                                              remote.chapter_uid == report->context->chapter_uids[
+                                                  std::clamp(report->chapter_index, 0,
+                                                      static_cast<int>(report->context->chapter_uids.size()) - 1)];
+                    ESP_LOGI("WeRead", "progress read-back book=%s has_position=%d progress=%.1f chapter=%s offset=%u update_time=%llu expected_chapter=%s expected_offset=%u expected_progress=%d chapter_match=%d",
+                             report->book_id.c_str(), remote.has_position ? 1 : 0,
+                             remote.fraction * 100.0f, remote.chapter_uid.c_str(),
+                             static_cast<unsigned>(remote.chapter_offset),
+                             static_cast<unsigned long long>(remote.update_time),
+                             report->context->chapter_uids[std::clamp(report->chapter_index, 0,
+                                 static_cast<int>(report->context->chapter_uids.size()) - 1)].c_str(),
+                             static_cast<unsigned>(report->chapter_offset), report->progress_percent,
+                             same_chapter ? 1 : 0);
+                } else {
+                    ESP_LOGW("WeRead", "progress read-back failed book=%s error=%d",
+                             report->book_id.c_str(), static_cast<int>(verify_error));
+                }
+            }
+        }
+    }
+    ESP_LOGI("WeRead", "progress worker stopped stack_hwm=%u bytes",
+             static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+    vTaskDelete(nullptr);
+}
+
+void QueueReadReport(PendingReadReport report) {
+    std::lock_guard<std::mutex> lock(report_mutex);
+    const bool coalesced = pending_report.has_value();
+    pending_report = std::move(report); // Coalesce rapid turns/checkpoints to the newest position.
+    ESP_LOGI("WeRead", "progress snapshot queued book=%s chapter=%d page=%d/%d progress=%d offset=%u coalesced=%d",
+             pending_report->book_id.c_str(), pending_report->chapter_index,
+             pending_report->page_index + 1, pending_report->page_count, pending_report->progress_percent,
+             static_cast<unsigned>(pending_report->chapter_offset),
+             coalesced ? 1 : 0);
+    if (report_worker_alive) return;
+    report_worker_alive = true;
+    if (xTaskCreate(ReadReportWorker, "weread_progress", 16 * 1024, nullptr, 3, nullptr) != pdPASS) {
+        report_worker_alive = false;
+        pending_report.reset();
+        ESP_LOGW("WeRead", "could not start progress report worker");
+    }
+}
+
 bool IsCancelled(void* context) {
     const auto* cancelled = static_cast<const std::atomic<bool>*>(context);
     return cancelled && cancelled->load(std::memory_order_acquire);
@@ -32,6 +147,34 @@ const char* ErrorText(reader::weread::Error error) {
         case Error::kProtocol: return "微信读书返回的数据无法识别";
         default: return "微信读书请求失败，请返回后重试";
     }
+}
+
+bool RemoteProgressIsNewer(const reader::weread::RemoteProgress& remote,
+                           const reader::BookSession& local) {
+    if (!remote.has_position) {
+        ESP_LOGI("WeRead", "progress comparison: remote has no saved position");
+        return false;
+    }
+    if (!local.HasSavedReadingPosition()) {
+        ESP_LOGI("WeRead", "progress comparison: remote selected because local position is absent remote_pct=%.1f",
+                 remote.fraction * 100.0f);
+        return true;
+    }
+    if (remote.update_time == 0) {
+        ESP_LOGI("WeRead", "progress comparison: local selected because remote updateTime is absent");
+        return false;
+    }
+    // WeRead updateTime may be reported in milliseconds or seconds.
+    const uint64_t remote_seconds = remote.update_time > 100000000000ULL
+                                        ? remote.update_time / 1000
+                                        : remote.update_time;
+    const auto local_seconds = static_cast<uint64_t>(local.SavedReadingPositionTime());
+    const bool remote_newer = remote_seconds > local_seconds;
+    ESP_LOGI("WeRead", "progress comparison: selected=%s remote_pct=%.1f remote_chapter=%s remote_offset=%u remote_time=%llu local_time=%llu",
+             remote_newer ? "remote" : "local", remote.fraction * 100.0f,
+             remote.chapter_uid.c_str(), static_cast<unsigned>(remote.chapter_offset),
+             static_cast<unsigned long long>(remote_seconds), static_cast<unsigned long long>(local_seconds));
+    return remote_newer;
 }
 }  // namespace
 
@@ -49,6 +192,87 @@ WeReadReaderModel::WeReadReaderModel(reader::weread::RemoteBook book) : remote_(
 void WeReadReaderModel::OnDownloadProgress(int percent, void* context) {
     static_cast<WeReadReaderModel*>(context)->ReportPreparationProgress(
         5 + percent * 65 / 100, "正在下载微信读书内容");
+}
+
+void WeReadReaderModel::OnProgressSaved() {
+    if (!progress_context_ || progress_context_->chapter_uids.empty()) {
+        ESP_LOGW("WeRead", "progress snapshot not queued book=%s reason=no remote progress context",
+                 remote_.book_id.c_str());
+        return;
+    }
+    PendingReadReport report;
+    report.book_id = remote_.book_id;
+    report.context = progress_context_;
+    report.chapter_index = ChapterIndex();
+    report.page_index = CurrentPageIndex();
+    report.page_count = std::max(1, PageCount());
+    report.session_id = progress_sync_session_id_;
+    if (report.chapter_index >= 0 &&
+        static_cast<size_t>(report.chapter_index) < progress_context_->chapter_word_counts.size()) {
+        // The converted EPUB has no source character map. Estimate WeRead's
+        // word offset from the chapter's catalog wordCount and local page ratio.
+        const auto total_words = progress_context_->chapter_word_counts[report.chapter_index];
+        report.chapter_offset = static_cast<uint32_t>(
+            static_cast<uint64_t>(total_words) * std::max(0, report.page_index) / report.page_count);
+    }
+    report.progress_percent = std::clamp(ReadingProgressX10() / 10, 0, 100);
+    const uint32_t total_seconds = ReadingSeconds();
+    report.reading_seconds = total_seconds >= session_reading_seconds_start_
+                                 ? total_seconds - session_reading_seconds_start_ : 0;
+    if (const auto* page = CurrentPageData()) {
+        size_t summary_chars = 0;
+        for (const auto& item : page->items) {
+            if (item.kind != reader::ContentKind::kText) continue;
+            for (size_t pos = 0; pos < item.text.size() && summary_chars < 20;) {
+                const unsigned char lead = static_cast<unsigned char>(item.text[pos]);
+                const size_t width = lead < 0x80 ? 1 : (lead & 0xe0) == 0xc0 ? 2 :
+                                     (lead & 0xf0) == 0xe0 ? 3 : (lead & 0xf8) == 0xf0 ? 4 : 1;
+                if (pos + width > item.text.size()) break;
+                report.summary.append(item.text, pos, width);
+                ++summary_chars;
+                pos += width;
+            }
+            if (summary_chars >= 20) break;
+        }
+    }
+    QueueReadReport(std::move(report));
+}
+
+bool WeReadReaderModel::ApplyRemoteProgress(const reader::weread::RemoteProgress& progress) {
+    if (!progress.has_position) return false;
+    bool restored = false;
+    int local_chapter = -1;
+    int chapter_progress_x10 = 0;
+
+    if (progress_context_ && !progress.chapter_uid.empty()) {
+        const auto& chapters = progress_context_->chapter_uids;
+        const auto found = std::find(chapters.begin(), chapters.end(), progress.chapter_uid);
+        if (found != chapters.end()) {
+            local_chapter = static_cast<int>(found - chapters.begin());
+            if (static_cast<size_t>(local_chapter) < progress_context_->chapter_word_counts.size()) {
+                const uint32_t word_count = progress_context_->chapter_word_counts[local_chapter];
+                if (word_count > 0) {
+                    chapter_progress_x10 = static_cast<int>(std::min<uint64_t>(
+                        1000, static_cast<uint64_t>(progress.chapter_offset) * 1000 / word_count));
+                    restored = GoToChapterProgress(local_chapter, chapter_progress_x10);
+                }
+            }
+        }
+    }
+
+    if (!restored) {
+        ESP_LOGW("WeRead", "remote chapter position unavailable; falling back to book percentage book=%s uid=%s pct=%.1f",
+                 remote_.book_id.c_str(), progress.chapter_uid.c_str(), progress.fraction * 100.0f);
+        restored = GoToReadingProgress(static_cast<int>(progress.fraction * 1000.0f));
+    } else {
+        ESP_LOGI("WeRead", "remote chapter position restored book=%s uid=%s chapter=%d chapter_pct=%.1f offset=%u",
+                 remote_.book_id.c_str(), progress.chapter_uid.c_str(), local_chapter,
+                 chapter_progress_x10 / 10.0f, static_cast<unsigned>(progress.chapter_offset));
+    }
+    if (!restored)
+        ESP_LOGW("WeRead", "remote progress navigation failed book=%s pct=%.1f",
+                 remote_.book_id.c_str(), progress.fraction * 100.0f);
+    return restored;
 }
 
 reader::book_screen::ModelResult WeReadReaderModel::Prepare(const reader::BookInfo& requested_info) {
@@ -81,14 +305,36 @@ reader::book_screen::ModelResult WeReadReaderModel::Prepare(const reader::BookIn
                      static_cast<int>(static_cast<reader::BookSession&>(*this).Error()));
             return {reader::book_screen::ModelResultCode::kFailed, "本地 EPUB 打开失败"};
         }
+        session_reading_seconds_start_ = ReadingSeconds();
+        progress_sync_session_id_ = next_report_session_id.fetch_add(1, std::memory_order_relaxed);
+        {
+            WeReadService context_service;
+            ServiceError context_error = ServiceError::kNone;
+            reader::weread::ProgressContext context;
+            if (context_service.LoadProgressContext(remote_.book_id, context, context_error))
+                progress_context_ = std::make_shared<reader::weread::ProgressContext>(std::move(context));
+            else {
+                progress_context_.reset();
+                ESP_LOGW("WeRead", "remote write-progress context unavailable error=%d",
+                         static_cast<int>(context_error));
+            }
+        }
         // Do not hold an SD transaction while waiting for the remote progress API.
         WeReadService service;
         reader::weread::RemoteProgress progress;
         ServiceError error = ServiceError::kNone;
-        if (service.GetProgress(remote_.book_id, progress, error) && progress.has_position &&
-            !HasSavedReadingPosition()) {
-            GoToReadingProgress(static_cast<int>(progress.fraction * 1000.0f));
+        if (service.GetProgress(remote_.book_id, progress, error) &&
+            RemoteProgressIsNewer(progress, *this)) {
+            ESP_LOGI("WeRead", "applying remote progress fraction=%.4f remote_chapter=%s remote_offset=%u remote_time=%llu local_time=%lld",
+                     progress.fraction, progress.chapter_uid.c_str(), static_cast<unsigned>(progress.chapter_offset),
+                     static_cast<unsigned long long>(progress.update_time),
+                     static_cast<long long>(SavedReadingPositionTime()));
+            ApplyRemoteProgress(progress);
             ReportPreparationProgress(90, "正在同步阅读进度");
+        } else if (progress.has_position) {
+            ESP_LOGI("WeRead", "keeping local progress local_time=%lld remote_time=%llu",
+                     static_cast<long long>(SavedReadingPositionTime()),
+                     static_cast<unsigned long long>(progress.update_time));
         } else if (error != Error::kNone) {
             ESP_LOGW("WeRead", "remote progress unavailable error=%d", static_cast<int>(error));
         }
@@ -102,13 +348,35 @@ reader::book_screen::ModelResult WeReadReaderModel::Prepare(const reader::BookIn
         local.path = path;
         local.format = reader::BookFormat::kEpub;
         if (Open(local)) {
+            session_reading_seconds_start_ = ReadingSeconds();
+            progress_sync_session_id_ = next_report_session_id.fetch_add(1, std::memory_order_relaxed);
+            {
+                WeReadService context_service;
+                ServiceError context_error = ServiceError::kNone;
+                reader::weread::ProgressContext context;
+                if (context_service.LoadProgressContext(remote_.book_id, context, context_error))
+                    progress_context_ = std::make_shared<reader::weread::ProgressContext>(std::move(context));
+                else {
+                    progress_context_.reset();
+                    ESP_LOGW("WeRead", "remote write-progress context unavailable error=%d",
+                             static_cast<int>(context_error));
+                }
+            }
             WeReadService progress_service;
             reader::weread::RemoteProgress progress;
             ServiceError progress_error = ServiceError::kNone;
             if (progress_service.GetProgress(remote_.book_id, progress, progress_error) &&
-                progress.has_position && !HasSavedReadingPosition()) {
-                GoToReadingProgress(static_cast<int>(progress.fraction * 1000.0f));
+                RemoteProgressIsNewer(progress, *this)) {
+                ESP_LOGI("WeRead", "applying remote progress fraction=%.4f remote_chapter=%s remote_offset=%u remote_time=%llu local_time=%lld",
+                         progress.fraction, progress.chapter_uid.c_str(), static_cast<unsigned>(progress.chapter_offset),
+                         static_cast<unsigned long long>(progress.update_time),
+                         static_cast<long long>(SavedReadingPositionTime()));
+                ApplyRemoteProgress(progress);
                 ReportPreparationProgress(90, "正在同步阅读进度");
+            } else if (progress.has_position) {
+                ESP_LOGI("WeRead", "keeping local progress local_time=%lld remote_time=%llu",
+                         static_cast<long long>(SavedReadingPositionTime()),
+                         static_cast<unsigned long long>(progress.update_time));
             } else if (progress_error != Error::kNone) {
                 ESP_LOGW("WeRead", "remote progress unavailable error=%d", static_cast<int>(progress_error));
             }

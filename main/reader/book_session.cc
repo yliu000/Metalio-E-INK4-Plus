@@ -972,7 +972,7 @@ void BookSession::StopReadingClock() {
     reading_clock_since_us_ = 0;
 }
 
-bool BookSession::SaveProgress() {
+bool BookSession::SaveProgress(bool notify_progress_observer) {
     if (!open_ || info_.path.empty()) {
         return false;
     }
@@ -1007,6 +1007,7 @@ bool BookSession::SaveProgress() {
     const bool ok = WriteFileAtomic(path.c_str(), reinterpret_cast<const uint8_t*>(&blob), sizeof(blob));
 #endif
     if (!ok) LogProgressFailure("enqueue", path.c_str());
+    if (ok && notify_progress_observer) OnProgressSaved();
     return ok;
 }
 
@@ -1559,6 +1560,7 @@ bool BookSession::Open(const BookInfo& info) {
 bool BookSession::OpenImpl(const BookInfo& info) {
     Close();
     has_saved_reading_position_ = false;
+    saved_reading_position_time_ = 0;
     close_progress_queued_ = false;
     last_progress_pct_ = -1;
     ReportOpenProgress(0, "正在检查书籍文件");
@@ -1609,6 +1611,12 @@ bool BookSession::OpenImpl(const BookInfo& info) {
     const bool has_prog =
         ReadProgressPos(prog_ch, prog_page, &prog_seconds, &prog_day_id, &prog_daily);
     has_saved_reading_position_ = has_prog;
+    if (has_prog) {
+        struct stat progress_stat{};
+        const auto progress_path = ProgressPath(info.path.c_str());
+        if (!progress_path.empty() && stat(progress_path.c_str(), &progress_stat) == 0)
+            saved_reading_position_time_ = progress_stat.st_mtime;
+    }
     // 尽早恢复时长，避免后续章加载失败走 Close 时把秒数写成 0
     reading_seconds_ = prog_seconds;
     reading_day_id_ = prog_day_id;
@@ -4207,6 +4215,18 @@ bool BookSession::GoToReadingProgress(int progress_x10) {
         offset -= count;
     }
     return false;
+}
+
+bool BookSession::GoToChapterProgress(int chapter, int progress_x10) {
+    if (!open_ || live_preview_active_ || !IsChapteredBook() || chapter < 0 || chapter >= chapter_count_)
+        return false;
+    if (chapter != chapter_index_ || pages_.empty()) {
+        if (!LoadChapter(chapter)) return false;
+    }
+    const int page_count = std::max(1, PageCount());
+    const int page = static_cast<int>(static_cast<int64_t>(page_count - 1) *
+                                      std::clamp(progress_x10, 0, 1000) / 1000);
+    return GoToPage(page);
 }
 
 int BookSession::ReadingProgressX10() const {

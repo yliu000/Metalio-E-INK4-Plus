@@ -243,7 +243,11 @@ void PollReaderPageWork() {
                 if (prefetched[0]) prefetched[0]->value = 1;
                 prefetch_attempted >>= 1;
             } else if (result->kind != Kind::kRefresh) InvalidateReaderPagePrefetch();
-            Book_Models().reader.session->SaveProgress();
+            // A refresh paints the current position but does not represent a
+            // user move. Persist it locally, but do not trigger remote sync;
+            // opening with a newer WeRead position must not echo it back as a
+            // newly read page before the user has turned a page.
+            Book_Models().reader.session->SaveProgress(result->kind != Kind::kRefresh);
             if (st.reader.read_chrome == BookUiState::ReadChrome::kSettings) RequestSettingsSheetPaint();
             if (pending) ready.reset();
             else {

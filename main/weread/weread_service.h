@@ -7,6 +7,16 @@
 
 namespace reader::weread {
 
+/** Per-open Web reader tokens and source chapter order used by read reports. */
+struct ProgressContext {
+    std::vector<std::string> chapter_uids;
+    std::vector<uint32_t> chapter_word_counts;
+    std::vector<uint32_t> chapter_indices;
+    std::string psvts;
+    std::string token;
+    std::string pclts;
+};
+
 /** 访问微信读书服务时可能发生的错误类别。 */
 enum class Error {
     kNone,
@@ -48,6 +58,10 @@ public:
 
     /** 读取指定书籍的远端阅读进度。 */
     virtual bool GetProgress(const std::string& book_id, RemoteProgress& out, Error& error) = 0;
+    virtual bool LoadProgressContext(const std::string& book_id, ProgressContext& out, Error& error) = 0;
+    virtual bool ReportProgress(const std::string& book_id, const ProgressContext& context,
+                                int chapter_index, uint32_t chapter_offset, int progress_percent,
+                                uint32_t reading_seconds, const std::string& summary, Error& error) = 0;
 };
 
 /**
@@ -73,6 +87,10 @@ public:
 
     /** 请求指定书籍的远端阅读进度。 */
     bool GetProgress(const std::string& book_id, RemoteProgress& out, Error& error) override;
+    bool LoadProgressContext(const std::string& book_id, ProgressContext& out, Error& error) override;
+    bool ReportProgress(const std::string& book_id, const ProgressContext& context,
+                        int chapter_index, uint32_t chapter_offset, int progress_percent,
+                        uint32_t reading_seconds, const std::string& summary, Error& error) override;
 
     /** worker 线程下载并校验 EPUB，成功后替换本地副本。 */
     Error DownloadBook(const RemoteBook& book, void (*progress)(int, void*) = nullptr,

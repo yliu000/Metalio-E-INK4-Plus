@@ -73,6 +73,18 @@ uint32_t JsonUint(const cJSON* object, const char* key) {
     return 0;
 }
 
+uint64_t JsonUint64(const cJSON* object, const char* key) {
+    const cJSON* value = cJSON_GetObjectItemCaseSensitive(object, key);
+    if (cJSON_IsNumber(value) && value->valuedouble >= 0 && value->valuedouble <= 9007199254740991.0)
+        return static_cast<uint64_t>(value->valuedouble);
+    if (cJSON_IsString(value) && value->valuestring) {
+        char* end = nullptr;
+        const auto parsed = std::strtoull(value->valuestring, &end, 10);
+        if (end != value->valuestring && *end == '\0') return parsed;
+    }
+    return 0;
+}
+
 /** Accept the boolean encodings used by the WeRead responses. */
 bool JsonTruthy(const cJSON* value) {
     return cJSON_IsTrue(value) || (cJSON_IsNumber(value) && value->valueint != 0) ||
@@ -601,15 +613,20 @@ bool WeReadService::GetProgress(const std::string& book_id, RemoteProgress& out,
         const cJSON* fraction = cJSON_GetObjectItemCaseSensitive(candidate, "progress");
         if (cJSON_IsNumber(fraction) && fraction->valuedouble >= 0 && fraction->valuedouble <= 100) {
             out.fraction = static_cast<float>(fraction->valuedouble / 100.0);
-            out.chapter_uid = JsonString(candidate, "chapterUid");
+            // The endpoint has returned chapterUid as either a JSON string or
+            // an integer; preserve both forms for the WeRead TOC mapping.
+            out.chapter_uid = JsonStringOrNumber(candidate, "chapterUid");
             out.chapter_offset = JsonUint(candidate, "chapterOffset");
-            out.update_time = JsonUint(candidate, "updateTime");
+            out.update_time = JsonUint64(candidate, "updateTime");
             out.has_position = true;
         }
     }
     cJSON_Delete(root);
     last_error_ = Error::kNone;
-    ESP_LOGI(TAG, "GetProgress succeeded has_position=%d", out.has_position ? 1 : 0);
+    ESP_LOGI(TAG, "GetProgress succeeded book=%s has_position=%d progress=%.1f chapter=%s offset=%u update_time=%llu",
+             book_id.c_str(), out.has_position ? 1 : 0, out.fraction * 100.0f,
+             out.chapter_uid.c_str(), static_cast<unsigned>(out.chapter_offset),
+             static_cast<unsigned long long>(out.update_time));
     return true;
 }
 

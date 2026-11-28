@@ -4,6 +4,7 @@
 #include "book_screen/book_models.h"
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -34,9 +35,14 @@ public:
     std::unique_ptr<reader::book_screen::IReaderModel> CreateReplacement() const override;
 
 private:
+    void OnProgressSaved() override;
+    bool ApplyRemoteProgress(const reader::weread::RemoteProgress& progress);
     static void OnDownloadProgress(int percent, void* context);
     reader::weread::RemoteBook remote_;
     reader::book_screen::BookMetadata metadata_;
+    std::shared_ptr<const reader::weread::ProgressContext> progress_context_;
+    uint32_t session_reading_seconds_start_ = 0;
+    uint32_t progress_sync_session_id_ = 0;
 };
 
 /** WeRead-backed implementation of the UI's generic shelf data contract. */

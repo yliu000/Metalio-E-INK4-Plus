@@ -114,6 +114,8 @@ public:
     const BookInfo& Info() const { return info_; }
     /** True when Open restored a chapter/page position from this book's local bookmark. */
     bool HasSavedReadingPosition() const { return has_saved_reading_position_; }
+    /** Unix timestamp of the local progress file, or zero when unavailable. */
+    int64_t SavedReadingPositionTime() const { return saved_reading_position_time_; }
     const std::string& Title() const { return display_title_; }
     const std::string& Author() const { return display_author_; }
 
@@ -130,6 +132,8 @@ public:
     bool GoToPage(int page);
     /** @brief 按千分比跳到全书位置；导航成功后由调用方保存进度。 */
     bool GoToReadingProgress(int progress_x10);
+    /** @brief 跳到指定章节的相对位置（0–1000）；导航成功后由调用方保存进度。 */
+    bool GoToChapterProgress(int chapter, int progress_x10);
     /** @brief 向后翻页，必要时加载下一章；不自动保存进度。 */
     bool NextPage();
     /** @brief 向前翻页，必要时加载上一章；不自动保存进度。 */
@@ -180,6 +184,7 @@ public:
 
     int ChapterIndex() const { return chapter_index_; }
     int ChapterCount() const { return chapter_count_; }
+    int CurrentPageIndex() const { return page_index_; }
 
     // 统一目录（TXT 解析 TOC / EPUB·EBOOK 章表）。无目录时 Count=0。
     int TocCount() const;
@@ -230,7 +235,13 @@ public:
      * @brief 提交 POS3 进度快照；合并同书待执行写入，由存储任务落盘。
      * @return 快照被接纳时返回 true；模拟器直接返回写盘结果。
      */
-    bool SaveProgress();
+    bool SaveProgress(bool notify_progress_observer = true);
+
+protected:
+    /** Called after a progress snapshot has been accepted for local persistence. */
+    virtual void OnProgressSaved() {}
+
+public:
 
     /** @brief 浅睡卸 SD 前关书/字体相关 FILE*（保留分页与元数据） */
     void DetachSdHandles();
@@ -506,6 +517,7 @@ private:
     // 终身累计阅读秒；仅 Close/Open 边界重置内存，Open 后从 .pos 恢复
     uint32_t reading_seconds_ = 0;
     bool has_saved_reading_position_ = false;
+    int64_t saved_reading_position_time_ = 0;
     // 单书当日秒 + 对应本地日戳（YYYYMMDD；0=未知/未对时）
     uint32_t daily_seconds_ = 0;
     uint32_t reading_day_id_ = 0;

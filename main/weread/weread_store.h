@@ -27,7 +27,7 @@ struct RemoteBook {
 struct RemoteProgress {
     std::string chapter_uid;
     uint32_t chapter_offset = 0;
-    uint32_t update_time = 0;
+    uint64_t update_time = 0;
     float fraction = 0.0f;
     bool has_position = false;
 };
