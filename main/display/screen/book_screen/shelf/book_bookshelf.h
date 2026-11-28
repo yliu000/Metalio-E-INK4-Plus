@@ -31,6 +31,7 @@ constexpr lv_coord_t kShelfListTailGap = UiSx(8); // 文件名与右侧大小/> 
 constexpr lv_coord_t kShelfViewToggleH = UiSy(34); // 切换外框高（原 30，仅放大）
 constexpr lv_coord_t kShelfViewBtnW = UiSx(80);    // 单侧按钮宽，容纳中英文文案
 constexpr lv_coord_t kShelfViewBtnH = UiSy(32);    // 单侧按钮高（原 28）
+constexpr lv_coord_t kShelfRefreshBtnW = UiSx(68);
 
 /** @brief 创建书架网格页 */
 struct ShelfUiState;

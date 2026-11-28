@@ -228,8 +228,9 @@ bool WeReadStore::ClearSession() const {
  * @param out 输出书籍列表；读取失败时清空。
  * @return 缓存有效或文件不存在时返回 true。
  */
-bool WeReadStore::LoadShelf(std::vector<RemoteBook>& out) const {
+bool WeReadStore::LoadShelf(std::vector<RemoteBook>& out, bool* cache_exists) const {
     out.clear();
+    if (cache_exists) *cache_exists = false;
     sd_access::Transaction transaction;
     if (!transaction) {
         ESP_LOGW(TAG, "LoadShelf failed: SD transaction unavailable");
@@ -243,6 +244,7 @@ bool WeReadStore::LoadShelf(std::vector<RemoteBook>& out) const {
         else ESP_LOGW(TAG, "LoadShelf failed: file open error=%d", errno);
         return missing;
     }
+    if (cache_exists) *cache_exists = true;
     ShelfHeader header{};
     bool ok = std::fread(&header, 1, sizeof(header), fp) == sizeof(header) && header.magic == kShelfMagic &&
               header.version == kVersion && header.record_size == sizeof(ShelfDiskRecord) &&

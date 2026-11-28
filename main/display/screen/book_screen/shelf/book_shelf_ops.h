@@ -40,6 +40,10 @@ void OnShelfListEntryLongPressed(lv_event_t* e);
 void OnShelfViewCoverClicked(lv_event_t* e);
 /** @brief 切换到列表视图 */
 void OnShelfViewListClicked(lv_event_t* e);
+/** @brief 刷新当前数据源书架；刷新期间保留旧列表。 */
+void OnShelfRefreshClicked(lv_event_t* e);
+/** @brief 创建并启动书架后台轮询定时器。 */
+void StartShelfRefreshPolling();
 /** @brief 渲染书架列表视图当前页 */
 void RenderBookshelfListPage();
 

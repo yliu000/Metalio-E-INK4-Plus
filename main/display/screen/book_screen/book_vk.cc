@@ -73,6 +73,7 @@ bool BookPageRepeatStep(int page_delta) {
     }
 
     if (std::strcmp(screen, kScreenBookshelf) == 0) {
+        if (st.shelf.directory_refreshing) return false;
         const int last = std::max(0, Book_ListPageCount() - 1);
         int next = st.shelf.list_page + page_delta;
         if (next < 0) {
@@ -333,6 +334,10 @@ bool BookScreen::OnVkKey(const char* key_name) {
     }
 
     if (std::strcmp(screen, kScreenBookshelf) == 0) {
+        if (st.shelf.directory_refreshing &&
+            (std::strcmp(key_name, "vk_prev") == 0 || std::strcmp(key_name, "vk_next") == 0)) {
+            return true;
+        }
         if (std::strcmp(key_name, "vk_home") == 0) {
             BookLvAsync(BackToReadingHomeAsync);
             return true;

@@ -5,6 +5,7 @@
 #include <string>
 #include <functional>
 #include "book_read_error.h"
+#include "book_source.h"
 #include <vector>
 
 #include "lvgl.h"
@@ -25,6 +26,8 @@ enum class ContentKind : uint8_t {
 
 struct BookInfo {
     std::string path;       // 绝对路径，如 /sdcard/metalio/e-ink/books/foo.epub
+    BookSource source = BookSource::kLocal; // 书籍来源；最近阅读恢复时用于重建对应 reader model
+    std::string source_id;  // 远端来源中的稳定 ID，例如微信读书 bookId
     std::string title;      // 显示名（文件名或 OPF 标题）
     std::string author;
     BookFormat format = BookFormat::kUnknown;

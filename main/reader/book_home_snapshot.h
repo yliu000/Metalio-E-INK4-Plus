@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "book_source.h"
+
 namespace reader {
 namespace book_home_snapshot {
 
@@ -30,6 +32,13 @@ struct WeekStats {
     uint32_t undated_seconds = 0; // retained until a trusted calendar date becomes available
 };
 
+/** 最近阅读项目。旧版 NVS 只有 path，读取时兼容为本地书。 */
+struct RecentBook {
+    std::string path;
+    BookSource source = BookSource::kLocal;
+    std::string source_id;
+};
+
 /** Add only the newly folded seconds; shares the existing NVS worker. */
 void AddDailyReadingSeconds(uint32_t date, uint32_t seconds);
 /** Memory-only current calendar week; no UI-side NVS access. */
@@ -49,6 +58,8 @@ void HydrateFromNvs();
 
 /** 成功 SaveProgress 后调用：将该书置为 MRU 头；已在队首则跳过。落盘异步。 */
 void NoteOpenedBook(const char* book_abs_path);
+/** 保存带来源身份的最近阅读记录；本地书仍可使用上面的兼容重载。 */
+void NoteOpenedBook(const char* book_abs_path, BookSource source, const char* source_id);
 
 /** 删书后调用：从 MRU 去掉该路径。落盘异步。 */
 void RemoveBook(const char* book_abs_path);
@@ -64,9 +75,13 @@ void SubtractAggregateContribution(uint32_t reading_seconds, bool finished);
  * 不访问 SD，文件存在性在打开时由后台检查。
  */
 size_t LoadRecentAbsPaths(std::vector<std::string>& out);
+/** 读出最近阅读绝对路径及来源信息，不访问 SD。 */
+size_t LoadRecentBooks(std::vector<RecentBook>& out);
 
 /** @brief 仅读取内存中的最近阅读路径，不检查磁盘；无内存记录时返回空串 */
 std::string LoadLatestAbsPath();
+/** 读出最新最近阅读项目及来源信息，不访问 SD。 */
+bool LoadLatestBook(RecentBook& out);
 
 /** 仅读内存；未 Hydrate 则 valid=false。 */
 AggregateStats LoadAggregateStats();

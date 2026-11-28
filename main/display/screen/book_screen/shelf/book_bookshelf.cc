@@ -123,7 +123,10 @@ void RenderBookshelfPage(ShelfUiState& shelf) {
                           SdUserPath(reader::kDefaultBooksDir));
             Book_ShowMessage(shelf.list_body, tip, Book_ListFont());
         } else {
-            Book_ShowMessage(shelf.list_body, Lang::Strings::COMMON_EMPTY, Book_ListFont());
+            Book_ShowMessage(shelf.list_body,
+                             shelf.shelf_status_message.empty() ? Lang::Strings::COMMON_EMPTY
+                                                                : shelf.shelf_status_message.c_str(),
+                             Book_ListFont());
         }
         if (shelf.list_footer != nullptr) {
             lv_label_set_text(shelf.list_footer, "1/1");
@@ -256,6 +259,8 @@ lv_obj_t* CreateBookshelfScreen(ShelfUiState& shelf,
                 shelf_state.shelf_title_lbl = nullptr;
                 shelf_state.shelf_view_cover_btn = nullptr;
                 shelf_state.shelf_view_list_btn = nullptr;
+                shelf_state.shelf_refresh_btn = nullptr;
+                shelf_state.create_refresh_login_screen = nullptr;
                 shelf_state.shelf_multi = false;
                 shelf_state.shelf_selected.clear();
                 ScreenPaintCoalesceReset(&s_shelf_check_paint);
@@ -281,6 +286,9 @@ lv_obj_t* CreateBookshelfScreen(ShelfUiState& shelf,
                                   : reader::book_screen::ShelfCapabilities{};
     shelf.shelf_view = capabilities.list_view ? BookReaderPrefsShelfView() : kBookReaderShelfViewCover;
     shelf.create_login_screen = create_login_screen;
+    shelf.create_refresh_login_screen = nullptr;
+    shelf.directory_refreshing = false;
+    shelf.shelf_status_message.clear();
     shelf.return_to_shelf = nullptr;
     shelf.display_title = title ? title : Lang::Strings::BOOK_SHELF_TITLE;
     if (capabilities.requires_sd && (shelf.shelf_dir.empty() || shelf.shelf_dir.rfind(reader::kDefaultBooksDir, 0) != 0)) {
@@ -290,6 +298,7 @@ lv_obj_t* CreateBookshelfScreen(ShelfUiState& shelf,
     shelf.shelf_title_lbl = nullptr;
     shelf.shelf_view_cover_btn = nullptr;
     shelf.shelf_view_list_btn = nullptr;
+    shelf.shelf_refresh_btn = nullptr;
 
     const lv_coord_t body_h = LV_VER_RES - status.height - kFooterH;
     if (shelf.list_page < 0) {
@@ -371,6 +380,22 @@ lv_obj_t* CreateBookshelfScreen(ShelfUiState& shelf,
     lv_obj_clear_flag(sep, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_move_to_index(sep, 1);
     if (!capabilities.list_view) lv_obj_add_flag(toggle, LV_OBJ_FLAG_HIDDEN);
+
+    if (capabilities.refresh) {
+        lv_obj_t* refresh = lv_button_create(header);
+        lv_obj_set_size(refresh, kShelfRefreshBtnW, kShelfViewBtnH);
+        lv_obj_set_style_bg_color(refresh, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(refresh, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(refresh, 4, 0);
+        HapticAttachClick(refresh);
+        lv_obj_add_event_cb(refresh, OnShelfRefreshClicked, LV_EVENT_CLICKED, nullptr);
+        lv_obj_t* label = lv_label_create(refresh);
+        lv_label_set_text(label, "刷新");
+        lv_obj_set_style_text_font(label, Book_ItemFont(), 0);
+        lv_obj_set_style_text_color(label, lv_color_white(), 0);
+        lv_obj_center(label);
+        shelf.shelf_refresh_btn = refresh;
+    }
 
     lv_obj_t* list_body = lv_obj_create(body);
     lv_obj_remove_style_all(list_body);

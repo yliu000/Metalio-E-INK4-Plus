@@ -31,6 +31,7 @@ struct ShelfCapabilities {
     bool multi_select = false;
     bool list_view = false;
     bool requires_sd = false;
+    bool refresh = false;
 };
 
 class IBookModel;
@@ -66,6 +67,7 @@ struct ShelfPage {
     int page = 0;
     bool ok = false;
     bool page_count_known = false;
+    bool refresh_result = false;
     int page_count = 1;
     ModelResult result{ModelResultCode::kFailed, {}};
     std::vector<ShelfEntry> entries;
@@ -80,6 +82,8 @@ public:
     virtual void RequestPage(const std::string& container_id, int page, int page_size) = 0;
     /** UI 线程轮询已完成结果。 */
     virtual bool PollPage(ShelfPage& page) = 0;
+    /** 启动一次后台远端刷新；仅当 capabilities.refresh 为 true 时调用。 */
+    virtual void RequestRefresh() {}
     virtual void Cancel() = 0;
     virtual int PageCount() const = 0;
     virtual bool HasKnownPageCount() const = 0;

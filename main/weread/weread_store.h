@@ -48,7 +48,7 @@ public:
     bool ClearSession() const;
 
     /** @brief 读取本地书架缓存；文件不存在时成功返回空书架。 */
-    bool LoadShelf(std::vector<RemoteBook>& out) const;
+    bool LoadShelf(std::vector<RemoteBook>& out, bool* cache_exists = nullptr) const;
 
     /** @brief 校验并原子写入书架缓存。 */
     bool SaveShelf(const std::vector<RemoteBook>& shelf) const;

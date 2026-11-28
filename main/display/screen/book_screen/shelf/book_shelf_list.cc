@@ -114,7 +114,11 @@ void UpdateShelfTitleLabel() {
                                         Book_Models().shelf.model->Capabilities().list_view
                                     ? kShelfViewBtnW * 2 + 1 + 12
                                     : 0;
-    const lv_coord_t max_w = Book_ContentWidth() - toggle_w;
+    const lv_coord_t refresh_w = Book_Models().shelf.model &&
+                                        Book_Models().shelf.model->Capabilities().refresh
+                                    ? kShelfRefreshBtnW + UiSx(8)
+                                    : 0;
+    const lv_coord_t max_w = Book_ContentWidth() - toggle_w - refresh_w;
     const lv_coord_t budget = max_w > 40 ? max_w : 40;
     lv_obj_set_width(st.shelf.shelf_title_lbl, budget);
     lv_label_set_long_mode(st.shelf.shelf_title_lbl, LV_LABEL_LONG_DOT);
@@ -126,6 +130,7 @@ static std::string s_requested_dir;
 static int s_requested_page = -1;
 static int s_requested_size = 0;
 static uint32_t s_directory_revision = 0;
+static void ShelfDirectoryTick(lv_timer_t*);
 void CancelShelfDirectory() {
     CancelShelfDelete();
     Book_State().shelf.screen_change_pending.store(false);
@@ -134,6 +139,11 @@ void CancelShelfDirectory() {
     if (s_shelf_directory_timer) lv_timer_del(s_shelf_directory_timer);
     s_shelf_directory_timer = nullptr;
     s_requested_page = -1;
+}
+
+void StartShelfRefreshPolling() {
+    if (!s_shelf_directory_timer)
+        s_shelf_directory_timer = lv_timer_create(ShelfDirectoryTick, 100, nullptr);
 }
 
 int ShelfDirectoryPages() {
@@ -163,12 +173,25 @@ static void ShelfDirectoryTick(lv_timer_t*) {
         // 本地会话可能仍存在，但服务端已拒绝它。由当前书架在 UI 线程进入登录页。
         if (!result.ok && result.result.code == reader::book_screen::ModelResultCode::kAuthenticationRequired &&
             st.shelf.create_login_screen && lv_screen_active() == st.shelf.list_scr) {
-            auto create_login = st.shelf.create_login_screen;
+            auto create_login = result.refresh_result && st.shelf.create_refresh_login_screen
+                                    ? st.shelf.create_refresh_login_screen : st.shelf.create_login_screen;
             CancelShelfDirectory();
             ScreenLoadReplace(create_login());
             return;
         }
+        if (result.refresh_result && !result.ok) {
+            st.shelf.directory_refreshing = false;
+            st.shelf.directory_error = result.result.message;
+            if (st.shelf.shelf_refresh_btn && lv_obj_is_valid(st.shelf.shelf_refresh_btn)) {
+                lv_obj_remove_state(st.shelf.shelf_refresh_btn, LV_STATE_DISABLED);
+                lv_label_set_text(lv_obj_get_child(st.shelf.shelf_refresh_btn, 0), "刷新");
+            }
+            ScreenShowToast(result.result.message.empty() ? "刷新失败，仍显示本地书架缓存"
+                                                           : result.result.message.c_str());
+            return;
+        }
         if (result.ok && result.entries.empty() && result.page > 0) {
+            st.shelf.directory_refreshing = false;
             --st.shelf.list_page;
             RenderBookshelfPage();
             return;
@@ -195,13 +218,20 @@ static void ShelfDirectoryTick(lv_timer_t*) {
             Book_Models().shelf.books.push_back(std::move(info));
         }
         st.shelf.directory_loading = false;
+        st.shelf.directory_refreshing = false;
         st.shelf.directory_failed = !result.ok;
         st.shelf.loaded_page = result.page;
         st.shelf.directory_error = result.ok ? std::string{} : result.result.message;
+        st.shelf.shelf_status_message = result.result.message;
+        if (st.shelf.shelf_refresh_btn && lv_obj_is_valid(st.shelf.shelf_refresh_btn)) {
+            lv_obj_remove_state(st.shelf.shelf_refresh_btn, LV_STATE_DISABLED);
+            lv_label_set_text(lv_obj_get_child(st.shelf.shelf_refresh_btn, 0), "刷新");
+        }
         RenderBookshelfPage();
+        if (result.refresh_result) ScreenShowToast("微信读书书架已刷新");
         if (!result.ok) { CancelShelfDirectory(); return; }
     }
-    if (!st.shelf.directory_loading && st.shelf.list_footer) {
+    if (!st.shelf.directory_loading && !st.shelf.directory_refreshing && st.shelf.list_footer) {
         if (model->HasKnownPageCount()) {
             lv_label_set_text_fmt(st.shelf.list_footer, "%d/%d", st.shelf.list_page + 1, ShelfDirectoryPages());
             lv_timer_del(s_shelf_directory_timer);
@@ -211,6 +241,20 @@ static void ShelfDirectoryTick(lv_timer_t*) {
             if (std::strcmp(lv_label_get_text(st.shelf.list_footer), text)) lv_label_set_text(st.shelf.list_footer, text);
         }
     }
+}
+
+void OnShelfRefreshClicked(lv_event_t*) {
+    auto& st = Book_State().shelf;
+    const auto model = Book_Models().shelf.model;
+    if (!model || !model->Capabilities().refresh || st.directory_loading || st.directory_refreshing) return;
+    st.directory_refreshing = true;
+    st.directory_error.clear();
+    if (st.shelf_refresh_btn && lv_obj_is_valid(st.shelf_refresh_btn)) {
+        lv_obj_add_state(st.shelf_refresh_btn, LV_STATE_DISABLED);
+        lv_label_set_text(lv_obj_get_child(st.shelf_refresh_btn, 0), "刷新中");
+    }
+    model->RequestRefresh();
+    StartShelfRefreshPolling();
 }
 
 bool EnsureShelfDirectoryPage() {
@@ -386,7 +430,10 @@ void RenderBookshelfListPage() {
     Book_DisableScroll(st.shelf.list_body);
 
     if (Book_Models().shelf.entries.empty()) {
-        Book_ShowMessage(st.shelf.list_body, Lang::Strings::COMMON_EMPTY, Book_ListFont());
+        Book_ShowMessage(st.shelf.list_body,
+                         st.shelf.shelf_status_message.empty() ? Lang::Strings::COMMON_EMPTY
+                                                               : st.shelf.shelf_status_message.c_str(),
+                         Book_ListFont());
         if (st.shelf.list_footer != nullptr) {
             lv_label_set_text(st.shelf.list_footer, "1/1");
         }

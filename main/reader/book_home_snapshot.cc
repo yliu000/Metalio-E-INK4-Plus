@@ -36,6 +36,7 @@ constexpr const char* kKeyHsFin = "hs_fin";
 constexpr const char* kKeyHsOk = "hs_ok";
 /** 单条相对路径上限，避免撑爆 NVS 字符串 */
 constexpr size_t kMaxRelLen = 200;
+constexpr size_t kMaxSourceIdLen = 64;
 /** 异步落盘：必须 INTERNAL 栈，禁止 PSRAM 栈上碰 Flash；含 Settings/string 余量 */
 constexpr uint32_t kPersistStack = 6 * 1024;
 
@@ -137,6 +138,57 @@ std::string RelToAbs(const std::string& rel) {
     abs.push_back('/');
     abs += rel;
     return abs;
+}
+
+bool DecodeRecentRecord(const std::string& value, RecentBook& out, std::string& relative_path) {
+    out = {};
+    relative_path.clear();
+    constexpr const char* kWeReadPrefix = "v2|weread|";
+    if (value.compare(0, std::strlen(kWeReadPrefix), kWeReadPrefix) == 0) {
+        const size_t id_start = std::strlen(kWeReadPrefix);
+        const size_t separator = value.find('|', id_start);
+        if (separator == std::string::npos) return false;
+        const std::string id = value.substr(id_start, separator - id_start);
+        const std::string rel = value.substr(separator + 1);
+        if (id.empty() || id.size() > kMaxSourceIdLen ||
+            !std::all_of(id.begin(), id.end(), [](unsigned char c) {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                       (c >= 'A' && c <= 'Z') || c == '_' || c == '-';
+            }) || !IsSafeRelPath(rel.c_str())) return false;
+        out.source = BookSource::kWeRead;
+        out.source_id = id;
+        relative_path = rel;
+        return true;
+    }
+    // Legacy NVS values are plain paths and therefore always mean local books.
+    if (!IsSafeRelPath(value.c_str())) return false;
+    relative_path = value;
+    return true;
+}
+
+bool EncodeRecentRecord(const char* absolute_path, BookSource source, const char* source_id,
+                        std::string& encoded, std::string& relative_path) {
+    if (!AbsToRel(absolute_path, relative_path)) return false;
+    if (source == BookSource::kLocal) {
+        encoded = relative_path;
+        return true;
+    }
+    if (source != BookSource::kWeRead || !source_id || !*source_id ||
+        std::strlen(source_id) > kMaxSourceIdLen ||
+        !std::all_of(source_id, source_id + std::strlen(source_id), [](unsigned char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                   (c >= 'A' && c <= 'Z') || c == '_' || c == '-';
+        })) return false;
+    encoded = "v2|weread|";
+    encoded += source_id;
+    encoded += '|';
+    encoded += relative_path;
+    return true;
+}
+
+bool RecentRecordPath(const std::string& encoded, std::string& relative_path) {
+    RecentBook ignored;
+    return DecodeRecentRecord(encoded, ignored, relative_path);
 }
 
 
@@ -280,7 +332,9 @@ void HydrateLocked() {
         for (size_t i = 0; i < kRecentMax; ++i) {
             s_recent_rel[i].clear();
             const std::string v = settings.GetString(kKeyRec[i], "");
-            if (IsSafeRelPath(v.c_str())) {
+            RecentBook decoded;
+            std::string relative_path;
+            if (DecodeRecentRecord(v, decoded, relative_path)) {
                 s_recent_rel[i] = v;
             }
         }
@@ -335,8 +389,13 @@ void HydrateFromNvs() {
 }
 
 void NoteOpenedBook(const char* book_abs_path) {
+    NoteOpenedBook(book_abs_path, BookSource::kLocal, nullptr);
+}
+
+void NoteOpenedBook(const char* book_abs_path, BookSource source, const char* source_id) {
+    std::string encoded;
     std::string rel;
-    if (!AbsToRel(book_abs_path, rel)) {
+    if (!EncodeRecentRecord(book_abs_path, source, source_id, encoded, rel)) {
         ESP_LOGW(TAG, "recent record rejected: invalid book path");
         return;
     }
@@ -345,14 +404,16 @@ void NoteOpenedBook(const char* book_abs_path) {
     {
         std::lock_guard<std::mutex> lock(s_mu);
         // 未 hydrate 时也允许改内存（启动竞态）；不在此读 Flash
-        if (!s_recent_rel[0].empty() && s_recent_rel[0] == rel) {
+        if (!s_recent_rel[0].empty() && s_recent_rel[0] == encoded) {
             return;
         }
         std::string next[kRecentMax];
-        next[0] = rel;
+        next[0] = encoded;
         size_t w = 1;
         for (size_t i = 0; i < kRecentMax && w < kRecentMax; ++i) {
-            if (s_recent_rel[i].empty() || s_recent_rel[i] == rel) {
+            std::string previous_path;
+            if (s_recent_rel[i].empty() ||
+                (RecentRecordPath(s_recent_rel[i], previous_path) && previous_path == rel)) {
                 continue;
             }
             next[w++] = std::move(s_recent_rel[i]);
@@ -385,7 +446,8 @@ void RemoveBook(const char* book_abs_path) {
     {
         std::lock_guard<std::mutex> lock(s_mu);
         for (size_t i = 0; i < kRecentMax; ++i) {
-            if (s_recent_rel[i] == rel) {
+            std::string recent_path;
+            if (RecentRecordPath(s_recent_rel[i], recent_path) && recent_path == rel) {
                 s_recent_rel[i].clear();
                 changed = true;
             }
@@ -436,20 +498,42 @@ void SubtractAggregateContribution(uint32_t reading_seconds, bool finished) {
 }
 
 std::string LoadLatestAbsPath() {
-    std::lock_guard<std::mutex> lock(s_mu);
-    for (const auto& rel : s_recent_rel) {
-        if (!rel.empty()) return RelToAbs(rel);
-    }
-    return {};
+    RecentBook recent;
+    return LoadLatestBook(recent) ? recent.path : std::string{};
 }
 
 size_t LoadRecentAbsPaths(std::vector<std::string>& out) {
     out.clear();
+    std::vector<RecentBook> recent;
+    LoadRecentBooks(recent);
+    out.reserve(recent.size());
+    for (auto& book : recent) out.push_back(std::move(book.path));
+    return out.size();
+}
+
+bool LoadLatestBook(RecentBook& out) {
     std::lock_guard<std::mutex> lock(s_mu);
-    for (const auto& relative : s_recent_rel) {
-        if (relative.empty()) continue;
-        const std::string absolute = RelToAbs(relative);
-        if (!absolute.empty()) out.push_back(absolute);
+    for (const auto& encoded : s_recent_rel) {
+        std::string relative_path;
+        if (!encoded.empty() && DecodeRecentRecord(encoded, out, relative_path)) {
+            out.path = RelToAbs(relative_path);
+            return !out.path.empty();
+        }
+    }
+    out = {};
+    return false;
+}
+
+size_t LoadRecentBooks(std::vector<RecentBook>& out) {
+    out.clear();
+    std::lock_guard<std::mutex> lock(s_mu);
+    for (const auto& encoded : s_recent_rel) {
+        if (encoded.empty()) continue;
+        RecentBook book;
+        std::string relative_path;
+        if (!DecodeRecentRecord(encoded, book, relative_path)) continue;
+        book.path = RelToAbs(relative_path);
+        if (!book.path.empty()) out.push_back(std::move(book));
     }
     return out.size();
 }

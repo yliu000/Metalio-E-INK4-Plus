@@ -39,6 +39,7 @@ lv_obj_t* s_qr_frame = nullptr;
 lv_obj_t* s_qr = nullptr;
 WeReadScreenFactory s_on_success = nullptr;
 WeReadScreenFactory s_on_cancel = nullptr;
+WeReadScreenFactory s_on_offline = nullptr;
 
 // 跨 section 的调用声明：Model 通过它们投递消息，协调层负责具体线程切换。
 std::unique_ptr<WeReadLoginUiMessage> MakeMessage(uint32_t generation, uint32_t login_attempt,
@@ -108,6 +109,7 @@ void OnScreenDeleted(lv_event_t* event) {
         s_qr = nullptr;
         s_on_success = nullptr;
         s_on_cancel = nullptr;
+        s_on_offline = nullptr;
     }
 }
 
@@ -118,6 +120,12 @@ void OnScreenDeleted(lv_event_t* event) {
  */
 void OnBack(lv_event_t*) {
     auto factory = s_on_cancel;
+    if (factory) ScreenLoadReplace(factory());
+}
+
+/** @brief 使用登录页调用方指定的离线目标页，不启动任何网络任务。 */
+void OnOffline(lv_event_t*) {
+    auto factory = s_on_offline;
     if (factory) ScreenLoadReplace(factory());
 }
 
@@ -172,14 +180,15 @@ lv_obj_t* MakeLabel(lv_obj_t* parent, const char* text, lv_coord_t width, const 
  * @brief 创建登录页操作按钮，使用黑底和居中的白字。
  * @note 由 CreateWeReadLoginScreen 在 LVGL/UI 线程调用。
  */
-void MakeActionButton(lv_obj_t* parent, const char* text, const lv_font_t* font, lv_event_cb_t on_click) {
+void MakeActionButton(lv_obj_t* parent, const char* text, const lv_font_t* font,
+                      lv_event_cb_t on_click, lv_coord_t width) {
     lv_obj_t* button = lv_button_create(parent);
-    lv_obj_set_size(button, UiSx(180), UiSy(48));
+    lv_obj_set_size(button, width, UiSy(48));
     lv_obj_set_style_bg_color(button, lv_color_black(), 0);
     lv_obj_set_style_radius(button, UiSx(6), 0);
     HapticAttachClick(button);
     lv_obj_add_event_cb(button, on_click, LV_EVENT_CLICKED, nullptr);
-    lv_obj_t* label = MakeLabel(button, text, UiSx(160), font);
+    lv_obj_t* label = MakeLabel(button, text, width - UiSx(16), font);
     lv_obj_set_style_text_color(label, lv_color_white(), 0);
     lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_center(label);
@@ -194,7 +203,8 @@ void MakeActionButton(lv_obj_t* parent, const char* text, const lv_font_t* font,
  * @return 新建的 LVGL 页面对象；调用方负责加载该页面。
  * @note 必须由 LVGL/UI 线程调用，因为函数会创建和配置 LVGL 对象。
  */
-lv_obj_t* CreateWeReadLoginScreen(WeReadScreenFactory on_success, WeReadScreenFactory on_cancel) {
+lv_obj_t* CreateWeReadLoginScreen(WeReadScreenFactory on_success, WeReadScreenFactory on_cancel,
+                                  WeReadScreenFactory on_offline) {
     // 为本次页面分配代次。后台任务和 UI 消息都携带此值，用来丢弃离开页面后才到达的旧结果。
     const uint32_t generation = s_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
     s_login_attempt.fetch_add(1, std::memory_order_acq_rel);
@@ -203,6 +213,7 @@ lv_obj_t* CreateWeReadLoginScreen(WeReadScreenFactory on_success, WeReadScreenFa
     // 登录页不决定成功后去哪：由调用方传入成功页和取消页工厂，方便测试页与正式书架复用。
     s_on_success = on_success;
     s_on_cancel = on_cancel;
+    s_on_offline = on_offline ? on_offline : on_cancel;
 
     // 页面使用项目字体包；字体不可用时退回 LVGL 默认字体。
     const lv_font_t* title_font = fontpack_lv_font_get(30, 4);
@@ -259,10 +270,12 @@ lv_obj_t* CreateWeReadLoginScreen(WeReadScreenFactory on_success, WeReadScreenFa
     lv_obj_align(actions, LV_ALIGN_BOTTOM_MID, 0, -bottom_margin);
     lv_obj_set_flex_flow(actions, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(actions, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(actions, UiSx(12), 0);
+    lv_obj_set_style_pad_column(actions, UiSx(6), 0);
     lv_obj_remove_flag(actions, LV_OBJ_FLAG_SCROLLABLE);
-    MakeActionButton(actions, "返回", body_font, OnBack);
-    MakeActionButton(actions, "刷新二维码", body_font, OnRefreshQr);
+    const lv_coord_t action_width = UiSx(112);
+    MakeActionButton(actions, "返回", body_font, OnBack, action_width);
+    MakeActionButton(actions, "离线进入", body_font, OnOffline, action_width);
+    MakeActionButton(actions, "刷新二维码", body_font, OnRefreshQr, action_width);
 
     // 登录请求和轮询会阻塞，因此放进独立任务，避免卡住 LVGL 事件处理。
     // alive 标志防止旧网络请求尚未结束时重复启动登录任务。

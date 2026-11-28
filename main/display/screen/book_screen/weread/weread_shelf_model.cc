@@ -1,6 +1,7 @@
 #include "weread_shelf_model.h"
 #include "weread_error_text.h"
 #include "reader/epub_document.h"
+#include "board.h"
 #include "sd_access.h"
 #include <sys/stat.h>
 #include <cerrno>
@@ -217,7 +218,10 @@ std::unique_ptr<reader::book_screen::IReaderModel> WeReadBookModel::CreateReader
     return std::make_unique<WeReadReaderModel>(remote_);
 }
 
-WeReadReaderModel::WeReadReaderModel(reader::weread::RemoteBook book) : remote_(std::move(book)) {
+WeReadReaderModel::WeReadReaderModel(reader::weread::RemoteBook book, std::string local_path,
+                                     bool resolve_cached_metadata)
+    : remote_(std::move(book)), local_path_override_(std::move(local_path)),
+      resolve_cached_metadata_(resolve_cached_metadata) {
     metadata_.id = remote_.book_id;
     metadata_.title = remote_.title;
     metadata_.author = remote_.author;
@@ -313,7 +317,23 @@ bool WeReadReaderModel::ApplyRemoteProgress(const reader::weread::RemoteProgress
 
 reader::book_screen::ModelResult WeReadReaderModel::Prepare(const reader::BookInfo& requested_info) {
     using ServiceError = reader::weread::Error;
-    const auto path = WeReadStore{}.LocalEpubPath(remote_);
+    WeReadStore store;
+    if (resolve_cached_metadata_) {
+        std::vector<reader::weread::RemoteBook> cached_books;
+        if (store.LoadShelf(cached_books)) {
+            const auto found = std::find_if(cached_books.begin(), cached_books.end(), [&](const auto& item) {
+                return item.book_id == remote_.book_id;
+            });
+            if (found != cached_books.end()) {
+                remote_ = *found;
+                metadata_.title = remote_.title;
+                metadata_.author = remote_.author;
+                ESP_LOGI("WeRead", "resolved recent book metadata from shelf cache id=%s",
+                         remote_.book_id.c_str());
+            }
+        }
+    }
+    std::string path = local_path_override_.empty() ? store.LocalEpubPath(remote_) : local_path_override_;
     metadata_.local_path = path;
     ReportPreparationProgress(kPrepareCheckPercent, "正在检查本地 EPUB");
     if (path.empty()) return {reader::book_screen::ModelResultCode::kFailed, "无效的书籍路径"};
@@ -351,6 +371,9 @@ reader::book_screen::ModelResult WeReadReaderModel::Prepare(const reader::BookIn
             return {reader::book_screen::ModelResultCode::kFailed,
                     reader::weread::ui::WeReadErrorText(error)};
         }
+        // 书名可能已随服务端书架更新；下载器按当前书名生成目标路径。
+        path = store.LocalEpubPath(remote_);
+        metadata_.local_path = path;
         ReportPreparationProgress(kPrepareAfterDownloadPercent, "EPUB 下载完成，正在准备阅读进度同步");
     } else {
         ESP_LOGI("WeRead", "opening cached EPUB");
@@ -358,26 +381,38 @@ reader::book_screen::ModelResult WeReadReaderModel::Prepare(const reader::BookIn
     }
 
     // 先完成网络同步准备，再由 Open 负责最后一段 72..100% 的 EPUB 读取和本地位置恢复进度。
-    ReportPreparationProgress(kPrepareProgressContextPercent, "正在准备微信读书进度同步");
-    {
-        WeReadService context_service;
-        ServiceError context_error = ServiceError::kNone;
-        reader::weread::ProgressContext context;
-        if (context_service.LoadProgressContext(remote_.book_id, context, context_error))
-            progress_context_ = std::make_shared<reader::weread::ProgressContext>(std::move(context));
-        else {
-            progress_context_.reset();
-            ESP_LOGW("WeRead", "remote write-progress context unavailable error=%d",
-                     static_cast<int>(context_error));
+    // 已有 EPUB 且设备离线时，直接使用 BookSession 保存的本地进度。
+    // 避免登录态检查、进度上下文和远端进度请求在离线环境下各自等待网络超时。
+    const bool network_ready = Board::GetInstance().IsNetworkReady();
+    if (!network_ready) {
+        progress_context_.reset();
+        ESP_LOGI("WeRead", "offline mode: opening EPUB with local progress only");
+        ReportPreparationProgress(kPrepareRemoteProgressPercent, "离线模式：跳过远端进度同步");
+    } else {
+        ReportPreparationProgress(kPrepareProgressContextPercent, "正在准备微信读书进度同步");
+        {
+            WeReadService context_service;
+            ServiceError context_error = ServiceError::kNone;
+            reader::weread::ProgressContext context;
+            if (context_service.LoadProgressContext(remote_.book_id, context, context_error))
+                progress_context_ = std::make_shared<reader::weread::ProgressContext>(std::move(context));
+            else {
+                progress_context_.reset();
+                ESP_LOGW("WeRead", "remote write-progress context unavailable error=%d",
+                         static_cast<int>(context_error));
+            }
         }
-    }
 
-    // 提前读取远端位置；与本地时间戳的比较和位置应用要等 Open 恢复本地进度后再做。
-    ReportPreparationProgress(kPrepareRemoteProgressPercent, "正在读取微信读书远端进度");
-    WeReadService progress_service;
+        // 提前读取远端位置；与本地时间戳的比较和位置应用要等 Open 恢复本地进度后再做。
+        ReportPreparationProgress(kPrepareRemoteProgressPercent, "正在读取微信读书远端进度");
+    }
     reader::weread::RemoteProgress progress;
     ServiceError progress_error = ServiceError::kNone;
-    const bool remote_progress_loaded = progress_service.GetProgress(remote_.book_id, progress, progress_error);
+    bool remote_progress_loaded = false;
+    if (network_ready) {
+        WeReadService progress_service;
+        remote_progress_loaded = progress_service.GetProgress(remote_.book_id, progress, progress_error);
+    }
     if (!remote_progress_loaded && progress_error != Error::kNone)
         ESP_LOGW("WeRead", "remote progress unavailable error=%d", static_cast<int>(progress_error));
 
@@ -385,6 +420,8 @@ reader::book_screen::ModelResult WeReadReaderModel::Prepare(const reader::BookIn
     reader::BookInfo local = requested_info;
     local.path = path;
     local.format = reader::BookFormat::kEpub;
+    local.source = reader::BookSource::kWeRead;
+    local.source_id = remote_.book_id;
     bool opened = false;
     {
         ScopedOpenProgressRange open_progress_range(*this, kPrepareOpenStartPercent,
@@ -417,7 +454,7 @@ reader::book_screen::ModelResult WeReadReaderModel::Prepare(const reader::BookIn
 }
 
 std::unique_ptr<reader::book_screen::IReaderModel> WeReadReaderModel::CreateReplacement() const {
-    return std::make_unique<WeReadReaderModel>(remote_);
+    return std::make_unique<WeReadReaderModel>(remote_, local_path_override_, resolve_cached_metadata_);
 }
 
 WeReadBookModel::WeReadBookModel(reader::weread::RemoteBook book)
@@ -470,17 +507,7 @@ reader::book_screen::ModelResult WeReadBookModel::LoadCover(
     return {};
 }
 
-reader::book_screen::ModelResult WeReadShelfModel::Load() {
-    std::vector<reader::weread::RemoteBook> remote_books;
-    reader::weread::Error error = reader::weread::Error::kNone;
-    if (!service_.SyncShelf(remote_books, error)) {
-        if (error == reader::weread::Error::kSessionExpired || error == reader::weread::Error::kLoginRequired)
-            return {reader::book_screen::ModelResultCode::kAuthenticationRequired,
-                    reader::weread::ui::WeReadErrorText(error)};
-        return {reader::book_screen::ModelResultCode::kUnavailable,
-                reader::weread::ui::WeReadErrorText(error)};
-    }
-
+void WeReadShelfModel::SetEntries(std::vector<reader::weread::RemoteBook> remote_books) {
     std::vector<reader::book_screen::ShelfEntry> entries;
     entries.reserve(remote_books.size());
     for (auto& book : remote_books) {
@@ -493,17 +520,113 @@ reader::book_screen::ModelResult WeReadShelfModel::Load() {
         entry.book = model;
         entries.push_back(std::move(entry));
     }
-    {
-        std::lock_guard<std::mutex> lock(page_mutex_);
-        entries_ = std::move(entries);
-        page_count_known_ = true;
+    std::lock_guard<std::mutex> lock(page_mutex_);
+    entries_ = std::move(entries);
+    page_count_known_ = true;
+}
+
+reader::book_screen::ModelResult WeReadShelfModel::Load(bool force_sync) {
+    using Code = reader::book_screen::ModelResultCode;
+    WeReadStore store;
+    std::vector<reader::weread::RemoteBook> cached_books;
+    bool cache_exists = false;
+    if (!store.LoadShelf(cached_books, &cache_exists))
+        return {Code::kUnavailable, "无法读取微信读书的本地书架缓存"};
+
+    if (cache_exists && !force_sync) {
+        ESP_LOGI("WeRead", "shelf opened from local cache books=%u",
+                 static_cast<unsigned>(cached_books.size()));
+        SetEntries(std::move(cached_books));
+        return {Code::kOk, "显示本地缓存；点击刷新同步微信读书"};
     }
-    return {};
+
+    // 离线进入、当前无网络或尚未登录且没有书架缓存时，不发起必然失败的网络请求。
+    if (!cache_exists && (offline_only_ || !Board::GetInstance().IsNetworkReady() ||
+                          !service_.IsLoggedIn())) {
+        std::lock_guard<std::mutex> lock(page_mutex_);
+        entries_.clear();
+        page_count_known_ = true;
+        return {Code::kOk, "离线模式：没有本地书架缓存，联网后可登录或刷新"};
+    }
+
+    std::vector<reader::weread::RemoteBook> remote_books;
+    reader::weread::Error error = reader::weread::Error::kNone;
+    if (service_.SyncShelf(remote_books, error)) {
+        SetEntries(std::move(remote_books));
+        return {};
+    }
+    if (error == reader::weread::Error::kSessionExpired || error == reader::weread::Error::kLoginRequired) {
+        if (cache_exists) SetEntries(std::move(cached_books));
+        return {Code::kAuthenticationRequired, reader::weread::ui::WeReadErrorText(error)};
+    }
+    if (cache_exists) {
+        SetEntries(std::move(cached_books));
+        ESP_LOGW("WeRead", "initial shelf sync failed; using cached shelf error=%d", static_cast<int>(error));
+        return {Code::kOk, "同步失败，继续显示本地缓存；点击刷新重试"};
+    }
+    return {Code::kUnavailable, reader::weread::ui::WeReadErrorText(error)};
+}
+
+reader::book_screen::ModelResult WeReadShelfModel::Refresh() {
+    std::vector<reader::weread::RemoteBook> remote_books;
+    reader::weread::Error error = reader::weread::Error::kNone;
+    if (service_.SyncShelf(remote_books, error)) {
+        SetEntries(std::move(remote_books));
+        return {};
+    }
+    if (error == reader::weread::Error::kSessionExpired || error == reader::weread::Error::kLoginRequired)
+        return {reader::book_screen::ModelResultCode::kAuthenticationRequired,
+                reader::weread::ui::WeReadErrorText(error)};
+    return {reader::book_screen::ModelResultCode::kUnavailable,
+            reader::weread::ui::WeReadErrorText(error)};
 }
 
 struct WeReadShelfModel::PageRequest {
     std::shared_ptr<WeReadShelfModel> model;
+    bool refresh = false;
 };
+
+void WeReadShelfModel::StartWorker(bool refresh) {
+    std::shared_ptr<WeReadShelfModel> self;
+    try {
+        self = std::static_pointer_cast<WeReadShelfModel>(shared_from_this());
+    } catch (const std::bad_weak_ptr&) {
+        std::lock_guard<std::mutex> lock(page_mutex_);
+        ready_page_.result = {reader::book_screen::ModelResultCode::kFailed,
+                              "WeReadShelfModel must be owned by shared_ptr"};
+        ready_page_.refresh_result = refresh;
+        page_ready_ = true;
+        page_loading_ = false;
+        page_worker_alive_ = false;
+        return;
+    }
+    auto request = std::unique_ptr<PageRequest>(new (std::nothrow) PageRequest{std::move(self), refresh});
+    const char* task_name = refresh ? "weread_shelf_refresh" : "weread_shelf_page";
+    if (!request || xTaskCreatePinnedToCore(PageWorker, task_name, 16 * 1024, request.get(),
+                                             tskIDLE_PRIORITY + 2, nullptr, 0) != pdPASS) {
+        std::lock_guard<std::mutex> lock(page_mutex_);
+        ready_page_.ok = false;
+        ready_page_.refresh_result = refresh;
+        ready_page_.result = {reader::book_screen::ModelResultCode::kFailed,
+                              "无法启动微信读书书架任务"};
+        page_ready_ = true;
+        page_loading_ = false;
+        page_worker_alive_ = false;
+        return;
+    }
+    request.release();
+}
+
+void WeReadShelfModel::RequestRefresh() {
+    {
+        std::lock_guard<std::mutex> lock(page_mutex_);
+        if (page_worker_alive_) return;
+        page_worker_alive_ = true;
+        page_cancelled_ = false;
+        page_ready_ = false;
+    }
+    StartWorker(true);
+}
 
 void WeReadShelfModel::RequestPage(const std::string& container_id, int page, int page_size) {
     bool start_worker = false;
@@ -530,43 +653,25 @@ void WeReadShelfModel::RequestPage(const std::string& container_id, int page, in
             start_worker = true;
         }
     }
-    if (!start_worker) return;
-
-    std::shared_ptr<WeReadShelfModel> self;
-    try {
-        self = std::static_pointer_cast<WeReadShelfModel>(shared_from_this());
-    } catch (const std::bad_weak_ptr&) {
-        std::lock_guard<std::mutex> lock(page_mutex_);
-        ready_page_.result = {reader::book_screen::ModelResultCode::kFailed,
-                              "WeReadShelfModel must be owned by shared_ptr"};
-        page_ready_ = true;
-        page_loading_ = false;
-        page_worker_alive_ = false;
-        return;
-    }
-    auto request = std::unique_ptr<PageRequest>(new (std::nothrow) PageRequest{std::move(self)});
-    if (!request || xTaskCreatePinnedToCore(PageWorker, "weread_shelf_page", 16 * 1024,
-                                             request.get(), tskIDLE_PRIORITY + 2, nullptr, 0) != pdPASS) {
-        std::lock_guard<std::mutex> lock(page_mutex_);
-        ready_page_.ok = false;
-        ready_page_.result = {reader::book_screen::ModelResultCode::kFailed,
-                              "could not start WeRead shelf worker"};
-        page_ready_ = true;
-        page_loading_ = false;
-        page_worker_alive_ = false;
-        return;
-    }
-    request.release();
+    if (start_worker) StartWorker(false);
 }
 
 void WeReadShelfModel::PageWorker(void* raw) {
     std::unique_ptr<PageRequest> request(static_cast<PageRequest*>(raw));
-    const auto load_result = request->model->Load();
-    request->model->PublishPage(load_result);
+    auto& model = *request->model;
+    reader::book_screen::ModelResult result;
+    if (request->refresh) {
+        ESP_LOGI("WeRead", "shelf refresh started");
+        result = model.Refresh();
+    } else {
+        const bool force_sync = std::exchange(model.sync_on_open_, false);
+        result = model.Load(force_sync);
+    }
+    model.PublishPage(result, request->refresh);
     vTaskDelete(nullptr);
 }
 
-void WeReadShelfModel::PublishPage(const reader::book_screen::ModelResult& load_result) {
+void WeReadShelfModel::PublishPage(const reader::book_screen::ModelResult& load_result, bool refresh_result) {
     std::lock_guard<std::mutex> lock(page_mutex_);
     if (page_cancelled_) {
         page_worker_alive_ = false;
@@ -576,13 +681,12 @@ void WeReadShelfModel::PublishPage(const reader::book_screen::ModelResult& load_
     const int page_size = latest_page_size_;
     ready_page_ = {};
     ready_page_.page = page;
-    ready_page_.page_count_known = static_cast<bool>(load_result);
+    ready_page_.refresh_result = refresh_result;
+    ready_page_.page_count_known = static_cast<bool>(load_result) || refresh_result;
     ready_page_.page_count = std::max(1, static_cast<int>((entries_.size() + page_size - 1) / page_size));
     ready_page_.ok = static_cast<bool>(load_result);
-    if (!ready_page_.ok) {
-        ready_page_.result = load_result;
-    } else {
-        ready_page_.result = {};
+    ready_page_.result = load_result;
+    if (ready_page_.ok) {
         const size_t start = static_cast<size_t>(page) * static_cast<size_t>(page_size);
         const size_t end = std::min(entries_.size(), start + static_cast<size_t>(page_size));
         if (start < end) {

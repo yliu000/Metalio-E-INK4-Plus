@@ -21,6 +21,7 @@
 #include "book_screen/book_vk.h"
 #include "book_screen/book_nav.h"
 #include "book_screen/reader/book_reader_overlay.h"
+#include "book_screen/weread/weread_shelf_model.h"
 
 #include <lvgl.h>
 #include "src/misc/cache/instance/lv_image_cache.h"
@@ -436,6 +437,14 @@ void RenderReaderPage() {
 }
 
 lv_obj_t* CreateReaderScreen(const reader::BookInfo& info) {
+    if (info.source == reader::BookSource::kWeRead && !info.source_id.empty()) {
+        reader::weread::RemoteBook remote;
+        remote.book_id = info.source_id;
+        remote.title = info.title;
+        return CreateReaderScreen(info,
+            std::make_unique<reader::weread::ui::WeReadReaderModel>(
+                std::move(remote), info.path, true));
+    }
     return CreateReaderScreen(info, std::make_unique<reader::book_screen::LocalReaderModel>(info));
 }
 

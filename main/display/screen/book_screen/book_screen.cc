@@ -18,8 +18,10 @@
 #include "book_screen/settings/book_font_multi.h"
 
 #include <lvgl.h>
+#include <algorithm>
 #include <atomic>
 #include <string>
+#include <vector>
 
 #include "assets/lang_config.h"
 #include "SdCardManager.hpp"
@@ -109,12 +111,31 @@ static lv_obj_t* CreateBookHome(bool continue_latest, const std::string& resume_
     ScreenSetIsHome(false);
 
     if (continue_latest && !ReaderWorkersBusy() && !st.reader.deferred_cleanup && SdCardManager::GetInstance().IsMounted()) {
-        const std::string latest = resume_path.empty() ? reader::book_home_snapshot::LoadLatestAbsPath() : resume_path;
+        reader::book_home_snapshot::RecentBook recent;
+        bool found_recent = false;
+        if (resume_path.empty()) {
+            found_recent = reader::book_home_snapshot::LoadLatestBook(recent);
+        } else {
+            std::vector<reader::book_home_snapshot::RecentBook> recent_books;
+            reader::book_home_snapshot::LoadRecentBooks(recent_books);
+            const auto found = std::find_if(recent_books.begin(), recent_books.end(),
+                [&](const auto& item) { return item.path == resume_path; });
+            if (found != recent_books.end()) {
+                recent = *found;
+                found_recent = true;
+            }
+            recent.path = resume_path;
+        }
+        const std::string latest = resume_path.empty() ? recent.path : resume_path;
         if (!latest.empty()) {
             reader::BookInfo info;
             info.path = latest;
             info.title = reader::TitleFromPath(latest.c_str());
             info.format = reader::DetectFormatByPath(latest.c_str());
+            if (found_recent) {
+                info.source = recent.source;
+                info.source_id = recent.source_id;
+            }
             Book_Models().shelf.books = {info};
             for (size_t i = 0; i < Book_Models().shelf.books.size(); ++i) {
                 if (Book_Models().shelf.books[i].path == latest) {
@@ -193,13 +214,15 @@ static lv_obj_t* CreateBookHome(bool continue_latest, const std::string& resume_
 
     Book_Models().shelf.books.clear();
     // 首页只恢复固定数量的最近阅读，不枚举书库。
-    std::vector<std::string> recent;
-    reader::book_home_snapshot::LoadRecentAbsPaths(recent);
+    std::vector<reader::book_home_snapshot::RecentBook> recent;
+    reader::book_home_snapshot::LoadRecentBooks(recent);
     for (const auto& path : recent) {
         reader::BookInfo info;
-        info.path = path;
-        info.title = reader::TitleFromPath(path.c_str());
-        info.format = reader::DetectFormatByPath(path.c_str());
+        info.path = path.path;
+        info.title = reader::TitleFromPath(path.path.c_str());
+        info.format = reader::DetectFormatByPath(path.path.c_str());
+        info.source = path.source;
+        info.source_id = path.source_id;
         Book_Models().shelf.books.push_back(std::move(info));
         if (Book_Models().shelf.books.size() >= reader::book_home_snapshot::kRecentDisplayMax) break;
     }

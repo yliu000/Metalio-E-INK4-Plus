@@ -56,8 +56,10 @@ struct ShelfUiState {
     bool directory_loading_shown = false; // 同一次等待只绘制一次提示
     int64_t directory_requested_us = 0; // 翻页加载提示的延迟起点
     bool directory_loading = false; // 当前目录页读取中
+    bool directory_refreshing = false; // 远端书架正在刷新，保留当前页面
     bool directory_failed = false; // 当前目录页读取失败
     std::string directory_error;
+    std::string shelf_status_message;
     int list_page_size = 9; // 书架默认 3×3；列表模式按行高算
     lv_coord_t shelf_cover_h = 0; // 书架封面高（按三行可用高度算）
     lv_coord_t shelf_content_h = 0; // 标题行以下可用高度
@@ -69,6 +71,8 @@ struct ShelfUiState {
     lv_obj_t* shelf_title_lbl = nullptr;
     lv_obj_t* shelf_view_cover_btn = nullptr;
     lv_obj_t* shelf_view_list_btn = nullptr;
+    lv_obj_t* shelf_refresh_btn = nullptr;
+    lv_obj_t* (*create_refresh_login_screen)() = nullptr;
 
     enum class NavRoot : uint8_t { kHome = 0, kShelf };
     NavRoot back_root = NavRoot::kHome;

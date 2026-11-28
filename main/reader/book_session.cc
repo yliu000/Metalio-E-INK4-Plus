@@ -672,6 +672,8 @@ void LogProgressFailure(const char* stage, const char*) {
 struct ProgressWrite {
     sd_access::DeferredTransaction access; // 排队期间阻止卸卡
     std::string path, book;
+    BookSource source = BookSource::kLocal;
+    std::string source_id;
     Pos3Blob blob{};
     std::atomic<bool> cancelled{false}; // 删除书籍后禁止已出队任务重新写回进度
 };
@@ -720,7 +722,7 @@ void DrainProgressWrites() {
                 book_home_snapshot::UpdateAggregateProgress(previous.reading_seconds, previous.pct_x10 >= 1000,
                     job->blob.reading_seconds, job->blob.pct_x10 >= 1000);
             }
-            book_home_snapshot::NoteOpenedBook(job->book.c_str());
+            book_home_snapshot::NoteOpenedBook(job->book.c_str(), job->source, job->source_id.c_str());
             BookSession::ProgressPeek snapshot;
             snapshot.progress_x10 = job->blob.pct_x10;
             snapshot.reading_seconds = job->blob.reading_seconds;
@@ -736,13 +738,21 @@ void DrainProgressWrites() {
     }
 }
 
-bool QueueProgressWrite(const std::string& path, const std::string& book, const Pos3Blob& blob) try {
+bool QueueProgressWrite(const std::string& path, const std::string& book, const Pos3Blob& blob,
+                        BookSource source, const std::string& source_id) try {
     auto job = std::make_unique<ProgressWrite>();
     if (!job->access) { errno = EBUSY; return false; }
     job->path = path; job->book = book; job->blob = blob;
+    job->source = source; job->source_id = source_id;
     std::lock_guard<std::mutex> lock(progress_write_mu);
     for (auto& queued : progress_writes) {
-        if (queued->path == path) { queued->blob = blob; return true; }
+        if (queued->path == path) {
+            queued->blob = blob;
+            queued->book = book;
+            queued->source = source;
+            queued->source_id = source_id;
+            return true;
+        }
     }
     if (progress_writes.size() >= 8) { errno = ENOBUFS; return false; }
     progress_writes.push_back(std::move(job));
@@ -1002,7 +1012,7 @@ bool BookSession::SaveProgress(bool notify_progress_observer) {
     }
 
 #ifndef EBOOK_EMULATOR
-    const bool ok = QueueProgressWrite(path, info_.path, blob);
+    const bool ok = QueueProgressWrite(path, info_.path, blob, info_.source, info_.source_id);
 #else
     const bool ok = WriteFileAtomic(path.c_str(), reinterpret_cast<const uint8_t*>(&blob), sizeof(blob));
 #endif
