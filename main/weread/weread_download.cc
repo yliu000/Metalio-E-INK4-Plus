@@ -429,26 +429,50 @@ bool DetectImageFormat(const char* path, ImageFormat& format) {
     return false;
 }
 
+size_t FileSize(const char* path);
+
 /** 验证分片头部的 MD5；校验对象是头部之后的编码载荷。 */
-bool ValidateShardFile(const char* path) {
+bool ValidateShardFile(const char* path, const char** failure_reason = nullptr) {
+    if (failure_reason) *failure_reason = "unknown";
     std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path, "rb"), fclose);
-    if (!file || fseek(file.get(), 0, SEEK_END) != 0) return false;
+    if (!file) { if (failure_reason) *failure_reason = "open_failed"; return false; }
+    if (fseek(file.get(), 0, SEEK_END) != 0) {
+        if (failure_reason) *failure_reason = "seek_failed";
+        return false;
+    }
     const long length = ftell(file.get());
-    if (length <= 32 || fseek(file.get(), 0, SEEK_SET) != 0) return false;
+    if (length <= 32) { if (failure_reason) *failure_reason = "too_short"; return false; }
+    if (fseek(file.get(), 0, SEEK_SET) != 0) {
+        if (failure_reason) *failure_reason = "seek_failed";
+        return false;
+    }
     char expected[33]{};
-    if (fread(expected, 1, 32, file.get()) != 32) return false;
-    for (int i = 0; i < 32; ++i)
-        if (!std::isxdigit(static_cast<unsigned char>(expected[i]))) return false;
+    if (fread(expected, 1, 32, file.get()) != 32) {
+        if (failure_reason) *failure_reason = "header_read_failed";
+        return false;
+    }
+    for (int i = 0; i < 32; ++i) {
+        if (!std::isxdigit(static_cast<unsigned char>(expected[i]))) {
+            if (failure_reason) *failure_reason = "header_not_hex";
+            return false;
+        }
+    }
     md5_context_t md5;
     uint8_t digest[16];
     esp_rom_md5_init(&md5);
-    if (fseek(file.get(), 32, SEEK_SET) != 0) return false;
+    if (fseek(file.get(), 32, SEEK_SET) != 0) {
+        if (failure_reason) *failure_reason = "payload_seek_failed";
+        return false;
+    }
     std::array<uint8_t, 1024> buffer{};
     for (;;) {
         const size_t got = fread(buffer.data(), 1, buffer.size(), file.get());
         if (got) esp_rom_md5_update(&md5, buffer.data(), got);
         if (got < buffer.size()) {
-            if (ferror(file.get())) return false;
+            if (ferror(file.get())) {
+                if (failure_reason) *failure_reason = "payload_read_failed";
+                return false;
+            }
             break;
         }
     }
@@ -457,8 +481,12 @@ bool ValidateShardFile(const char* path) {
         char hex[3];
         std::snprintf(hex, sizeof(hex), "%02x", digest[i]);
         if (std::tolower(static_cast<unsigned char>(expected[i * 2])) != hex[0] ||
-            std::tolower(static_cast<unsigned char>(expected[i * 2 + 1])) != hex[1]) return false;
+            std::tolower(static_cast<unsigned char>(expected[i * 2 + 1])) != hex[1]) {
+            if (failure_reason) *failure_reason = "md5_mismatch";
+            return false;
+        }
     }
+    if (failure_reason) *failure_reason = "ok";
     return true;
 }
 
@@ -573,12 +601,34 @@ bool DecodeShardFiles(const std::vector<std::string>& shards, const char* encode
     std::unique_ptr<FILE, decltype(&fclose)> encoded(fopen(encoded_path, "wb"), fclose);
     if (!encoded || shards.empty()) return false;
     bool skip_first = true;
-    for (const auto& path : shards) {
-        if (!ValidateShardFile(path.c_str()) || !AppendShardPayload(path.c_str(), encoded.get(), skip_first))
+    for (size_t index = 0; index < shards.size(); ++index) {
+        const auto& path = shards[index];
+        const char* reason = nullptr;
+        if (!ValidateShardFile(path.c_str(), &reason)) {
+            ESP_LOGW("WeRead", "chapter shard rejected part=%u file_bytes=%u reason=%s",
+                     static_cast<unsigned>(index), static_cast<unsigned>(FileSize(path.c_str())), reason);
             return false;
+        }
+        if (!AppendShardPayload(path.c_str(), encoded.get(), skip_first)) {
+            ESP_LOGW("WeRead", "chapter shard append failed part=%u file_bytes=%u",
+                     static_cast<unsigned>(index), static_cast<unsigned>(FileSize(path.c_str())));
+            return false;
+        }
     }
-    if (fclose(encoded.release()) != 0 || !ReverseShardSwaps(encoded_path) ||
-        !DecodeBase64File(encoded_path, decoded_path)) return false;
+    if (fclose(encoded.release()) != 0) {
+        ESP_LOGW("WeRead", "chapter shard encoded file close failed");
+        return false;
+    }
+    if (!ReverseShardSwaps(encoded_path)) {
+        ESP_LOGW("WeRead", "chapter shard swap reversal failed encoded_bytes=%u",
+                 static_cast<unsigned>(FileSize(encoded_path)));
+        return false;
+    }
+    if (!DecodeBase64File(encoded_path, decoded_path)) {
+        ESP_LOGW("WeRead", "chapter shard base64 decode failed encoded_bytes=%u",
+                 static_cast<unsigned>(FileSize(encoded_path)));
+        return false;
+    }
     remove(encoded_path);
     return true;
 }
@@ -1246,6 +1296,9 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
         remove(e0_file.path.c_str());
         error = shard("e_0", e0_file.path.c_str(), true);
         if (error != Error::kNone) return error;
+        ESP_LOGI("WeRead", "chapter shard response chapter=%u part=e_0 status=%d body_bytes=%u file_bytes=%u",
+                 static_cast<unsigned>(i + 1), status, static_cast<unsigned>(response.size()),
+                 static_cast<unsigned>(FileSize(e0_file.path.c_str())));
         if (i == 0 && response.empty() && FileStartsWith(e0_file.path.c_str(), "PK\003\004")) {
             if (!CopyFile(e0_file.path.c_str(), temp.path.c_str())) return Error::kStorage;
             whole = true;
@@ -1289,12 +1342,16 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
                 remove(shard_file.path.c_str());
                 error = shard(part, shard_file.path.c_str(), true);
                 if (error != Error::kNone) return error;
+                ESP_LOGI("WeRead", "chapter shard response chapter=%u part=%s status=%d body_bytes=%u file_bytes=%u",
+                         static_cast<unsigned>(i + 1), part, status, static_cast<unsigned>(response.size()),
+                         static_cast<unsigned>(FileSize(shard_file.path.c_str())));
                 if (!response.empty()) return Error::kProtocol;
                 shard_paths.push_back(shard_file.path);
             }
             TempFile encoded{shard_base + ".encoded.part"};
             if (!DecodeShardFiles(shard_paths, encoded.path.c_str(), decoded.path.c_str())) {
-                ESP_LOGW("WeRead", "chapter shard validation/decode failed chapter=%u", static_cast<unsigned>(i + 1));
+                ESP_LOGW("WeRead", "chapter shard validation/decode failed chapter=%u shard_count=%u",
+                         static_cast<unsigned>(i + 1), static_cast<unsigned>(shard_paths.size()));
                 return Error::kProtocol;
             }
         }

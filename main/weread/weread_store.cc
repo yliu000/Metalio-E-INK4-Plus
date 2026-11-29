@@ -134,7 +134,8 @@ bool WriteAtomically(const std::string& path, const void* data, size_t size) {
 bool WeReadStore::EnsureStore() const {
     sd_access::Transaction transaction;
     const bool ok = transaction && SdEnsureAppLayout() && SdEnsureDir(SD_PATH_WEREAD_STATE) &&
-                    SdEnsureDir(SD_PATH_WEREAD_STATE "/books") && SdEnsureDir(SD_PATH_WEREAD_BOOKS);
+                    SdEnsureDir(SD_PATH_WEREAD_STATE "/books") &&
+                    SdEnsureDir(SD_PATH_WEREAD_STATE "/covers") && SdEnsureDir(SD_PATH_WEREAD_BOOKS);
     if (ok) ESP_LOGI(TAG, "EnsureStore ok");
     else ESP_LOGW(TAG, "EnsureStore failed: directory setup unavailable");
     return ok;
@@ -324,6 +325,60 @@ bool WeReadStore::SaveShelf(const std::vector<RemoteBook>& shelf) const {
         return false;
     }
     ESP_LOGI(TAG, "SaveShelf ok books=%u", static_cast<unsigned>(shelf.size()));
+    return true;
+}
+
+/** @brief 获取以 bookId 和 cover URL 校验值区分的封面缓存路径。 */
+std::string WeReadStore::CachedCoverPath(const RemoteBook& book) const {
+    if (!SafeBookId(book.book_id) || book.cover_url.empty()) return {};
+    const uint32_t url_crc = Crc(book.cover_url.data(), book.cover_url.size());
+    char suffix[16];
+    std::snprintf(suffix, sizeof(suffix), "-%08x.img", static_cast<unsigned>(url_crc));
+    return std::string(SD_PATH_WEREAD_STATE) + "/covers/" + book.book_id + suffix;
+}
+
+/** @brief 原子保存封面文件；写入临时文件并同步到 SD 后再替换缓存。 */
+bool WeReadStore::SaveCoverCache(const RemoteBook& book, const std::string& source_path) const {
+    const std::string destination = CachedCoverPath(book);
+    if (destination.empty() || source_path.empty()) return false;
+    sd_access::Transaction transaction;
+    if (!transaction || !SdEnsureAppLayout() || !SdEnsureDir(SD_PATH_WEREAD_STATE) ||
+        !SdEnsureDir(SD_PATH_WEREAD_STATE "/covers")) {
+        ESP_LOGW(TAG, "SaveCoverCache failed: SD directory unavailable");
+        return false;
+    }
+    const std::string temporary = destination + ".tmp";
+    FILE* input = std::fopen(source_path.c_str(), "rb");
+    FILE* output = std::fopen(temporary.c_str(), "wb");
+    if (!input || !output) {
+        const int error = errno;
+        if (input) std::fclose(input);
+        if (output) std::fclose(output);
+        unlink(temporary.c_str());
+        ESP_LOGW(TAG, "SaveCoverCache failed: file open error=%d", error);
+        return false;
+    }
+    std::array<uint8_t, 4096> buffer{};
+    bool ok = true;
+    for (;;) {
+        const size_t read = std::fread(buffer.data(), 1, buffer.size(), input);
+        if (read && std::fwrite(buffer.data(), 1, read, output) != read) { ok = false; break; }
+        if (read < buffer.size()) {
+            if (std::ferror(input)) ok = false;
+            break;
+        }
+    }
+    if (ok) ok = std::fflush(output) == 0 && fsync(fileno(output)) == 0;
+    const bool input_closed = std::fclose(input) == 0;
+    const bool output_closed = std::fclose(output) == 0;
+    ok = ok && input_closed && output_closed;
+    if (!ok || !ReplaceTempFile(temporary, destination)) {
+        const int error = errno;
+        unlink(temporary.c_str());
+        ESP_LOGW(TAG, "SaveCoverCache failed: copy or replace error=%d", error);
+        return false;
+    }
+    ESP_LOGI(TAG, "SaveCoverCache ok book=%s", book.book_id.c_str());
     return true;
 }
 

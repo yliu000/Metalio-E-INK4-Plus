@@ -1,9 +1,12 @@
 #include "weread_shelf_model.h"
 #include "weread_error_text.h"
+#include "weread/weread_store.h"
 #include "reader/epub_document.h"
 #include "board.h"
+#include "power_policy.h"
 #include "sd_access.h"
 #include <sys/stat.h>
+#include <unistd.h>
 #include <cerrno>
 
 #include "reader/http_download_file.h"
@@ -480,6 +483,44 @@ reader::book_screen::ModelResult WeReadBookModel::LoadCover(
         return {ModelResultCode::kCancelled, "cover request cancelled"};
     }
 
+    // 先查持久封面缓存。下载器自己的 HTTP 临时缓存会在请求结束后删除，
+    // 因此这里另存一份，保证后续进入书架时可离线显示封面。
+    reader::weread::WeReadStore store;
+    const std::string cached_path = store.CachedCoverPath(remote_);
+    if (!cached_path.empty()) {
+        bool cache_exists = false;
+        {
+            sd_access::Transaction transaction;
+            struct stat st {};
+            cache_exists = transaction && stat(cached_path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+            if (cache_exists && reader::DecodeImageFileToL8(
+                                    cached_path.c_str(), max_width, max_height, out,
+                                    cancelled ? IsCancelled : nullptr,
+                                    const_cast<std::atomic<bool>*>(cancelled))) {
+                out.BindDsc();
+                ESP_LOGI("WeRead", "cover cache hit book=%s", remote_.book_id.c_str());
+                return {};
+            }
+        }
+        if (cache_exists) {
+            ESP_LOGW("WeRead", "cover cache invalid book=%s; removing", remote_.book_id.c_str());
+            sd_access::Transaction transaction;
+            if (transaction) unlink(cached_path.c_str());
+            out.Reset();
+        }
+    }
+    if (cancelled && cancelled->load(std::memory_order_acquire)) {
+        return {ModelResultCode::kCancelled, "cover request cancelled"};
+    }
+
+    // 书架初次进入时网络可能处于低功耗关闭状态。HTTP 请求前需要声明网络需求，
+    // 再按板级策略唤醒网络；只调用 DownloadHttpToCache 不会自动恢复 Wi-Fi。
+    PowerNeedHold network_hold(PowerNeed::OtaDownload);
+    if (!Board::GetInstance().EnsureNetworkReady()) {
+        ESP_LOGW("WeRead", "cover network unavailable book=%s", remote_.book_id.c_str());
+        return {ModelResultCode::kUnavailable, "network unavailable"};
+    }
+
     std::string error;
     auto downloaded = reader::DownloadHttpToCache(
         remote_.cover_url.c_str(), error, nullptr,
@@ -504,6 +545,8 @@ reader::book_screen::ModelResult WeReadBookModel::LoadCover(
         return {code, "cover image could not be decoded"};
     }
     out.BindDsc();
+    // 持久化失败不影响这次显示；HTTP 临时文件解码后的像素已经在 out 中。
+    store.SaveCoverCache(remote_, downloaded->path);
     return {};
 }
 

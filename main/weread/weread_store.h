@@ -53,6 +53,12 @@ public:
     /** @brief 校验并原子写入书架缓存。 */
     bool SaveShelf(const std::vector<RemoteBook>& shelf) const;
 
+    /** @brief 返回指定书籍和封面 URL 对应的本地封面缓存路径。 */
+    std::string CachedCoverPath(const RemoteBook& book) const;
+
+    /** @brief 将已下载并校验的封面复制到持久缓存；失败不影响当前封面显示。 */
+    bool SaveCoverCache(const RemoteBook& book, const std::string& source_path) const;
+
     /** @brief 返回指定书籍的缓存目录；书籍 ID 不安全时返回空字符串。 */
     std::string BookCacheDirectory(const std::string& book_id) const;
 
